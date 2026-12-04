@@ -222,3 +222,38 @@ def test_cli_build_refuses_silent_untranslated_target_and_hints_named_run(
 
     res_ok = runner.invoke(app, ["build", "--run", "or-free", "--mode", "target", "--format", "epub"])
     assert res_ok.exit_code == 0
+
+
+def test_dotenv_autoload_and_clean_missing_api_key_error(tmp_path: Path, monkeypatch) -> None:
+    import os
+
+    from eoat.config import load_dotenv
+
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.delenv("OPENROUTER_API_KEY", raising=False)
+    monkeypatch.setenv("KEEP_EXISTING", "from_shell")
+
+    runner = CliRunner()
+    assert runner.invoke(app, ["init", "-s", "ru", "-t", "en"]).exit_code == 0
+    ProjectStore(tmp_path).save_segments(_book_segments()[:1])
+
+    # Missing API key exits cleanly with exit_code=1, friendly tip, and no Python traceback.
+    res_missing = runner.invoke(
+        app,
+        ["translate", "--backend", "openrouter", "--model", "google/gemini-3.8-flash", "--force", "--yes"],
+    )
+    assert res_missing.exit_code == 1
+    assert "Error:" in res_missing.stdout
+    assert "OPENROUTER_API_KEY" in res_missing.stdout
+    assert ".env" in res_missing.stdout
+    assert "Traceback" not in res_missing.stdout
+
+    # `.env` auto-loads on CLI startup and respects comments/quotes without overwriting exported vars.
+    (tmp_path / ".env").write_text(
+        '# secret key\nOPENROUTER_API_KEY="sk-or-from-dotenv"\nexport KEEP_EXISTING="override"\n',
+        encoding="utf-8",
+    )
+    loaded = load_dotenv(tmp_path)
+    assert loaded == ["OPENROUTER_API_KEY"]
+    assert os.environ["OPENROUTER_API_KEY"] == "sk-or-from-dotenv"
+    assert os.environ["KEEP_EXISTING"] == "from_shell"

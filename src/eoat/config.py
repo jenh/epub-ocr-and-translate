@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 import tomllib
 from pathlib import Path
 from typing import Literal
@@ -164,6 +165,36 @@ class ProjectConfig(BaseModel):
     ingest: IngestConfig = Field(default_factory=IngestConfig)
     translate: TranslateConfig = Field(default_factory=TranslateConfig)
     build: BuildConfig = Field(default_factory=BuildConfig)
+
+
+def load_dotenv(project_dir: Path | None = None, env_path: Path | None = None) -> list[str]:
+    """Load `KEY=VALUE` pairs from `.env` if present without overriding exported env vars."""
+    target = env_path or ((project_dir or Path.cwd()) / ".env")
+    if not target.is_file():
+        return []
+
+    loaded: list[str] = []
+    for raw_line in target.read_text(encoding="utf-8").splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("#"):
+            continue
+        if line.startswith("export "):
+            line = line[len("export "):].strip()
+        if "=" not in line:
+            continue
+        key, val = line.split("=", 1)
+        key = key.strip()
+        val = val.strip()
+        if not key or not (key.replace("_", "").isalnum()):
+            continue
+        if len(val) >= 2 and val[0] == val[-1] and val[0] in {"'", '"'}:
+            val = val[1:-1]
+        elif " #" in val:
+            val = val.split(" #", 1)[0].rstrip()
+        if key not in os.environ:
+            os.environ[key] = val
+            loaded.append(key)
+    return loaded
 
 
 def load_config(project_dir: Path | None = None, config_path: Path | None = None) -> ProjectConfig:

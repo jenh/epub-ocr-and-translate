@@ -116,10 +116,16 @@ Deliverables are written to `dist/` (`book_en.epub`, `book_en.pdf`, `book_biling
 
 ## Quickstart 2: OpenRouter (Free Models, Gemini, Claude, etc.) with Spend Guardrails
 
-One `OPENROUTER_API_KEY` unlocks `:free` models as well as Gemini, Claude, Qwen, and DeepSeek, with live pricing lookup before you spend a cent:
+One `OPENROUTER_API_KEY` unlocks `:free` models as well as Gemini, Claude, Qwen, and DeepSeek, with live pricing lookup before you spend a cent. Putting the key in a local `.env` file (gitignored automatically) keeps secrets out of your shell history:
 
 ```bash
-export OPENROUTER_API_KEY="sk-or-..."
+# Recommended: put OPENROUTER_API_KEY=... in .env using an editor (avoids saving secrets in shell history)
+nano .env   # or: python3 -c "import getpass; open('.env','a').write('OPENROUTER_API_KEY='+getpass.getpass()+'\n')"
+chmod 600 .env
+
+# Discover free / vision / low-cost OpenRouter models and live prices
+eoat models --free
+eoat models --vision --search flash
 
 # Check live token & cost estimate first
 eoat translate --backend openrouter --model "google/gemini-3.8-flash" --dry-run
@@ -136,7 +142,8 @@ Models whose endpoints require reasoning (such as `google/gemini-3.5-flash-lite`
 For direct Gemini PDF understanding (native multimodal PDF transcription) or Gemini translation, install the optional `[gemini]` extra first (`pip install -e ".[gemini]"`):
 
 ```bash
-export GEMINI_API_KEY="..."
+# Add GEMINI_API_KEY=... inside .env using your editor (keeps secrets out of shell history)
+nano .env
 eoat ingest scanned_book.pdf --backend gemini --max-cost 1.00
 eoat translate --backend gemini --model gemini-4-hydrogen --max-cost 5.00
 ```
@@ -146,13 +153,11 @@ eoat translate --backend gemini --model gemini-4-hydrogen --max-cost 5.00
 Tesseract is free and fast on modern prints, but struggles on **19th-century/archival typefaces, italic scripts, ornate page borders, low-DPI scans, dense diacritics, or mixed-script pages**. `eoat ingest` automatically flags wrong-script legacy OCR layers on scanned PDFs and prints a tip if Tesseract output still looks noisy; when that happens, switch to a multimodal Vision LLM with a `--max-cost` cap:
 
 ```bash
-# Option A: Page-by-page VLM OCR via OpenRouter (no extra Python packages needed; resumes per page!)
-export OPENROUTER_API_KEY="sk-or-..."
+# Option A: Page-by-page VLM OCR via OpenRouter (uses .env or OPENROUTER_API_KEY; resumes per page!)
 eoat ingest scanned_book.pdf --backend openrouter --vision-model "google/gemini-3.5-flash-lite" --max-cost 0.50 --force
-# Free VLM options on OpenRouter: "nvidia/nemotron-3.5-super-vl:free" or "google/gemma-4-31b-it:free"
+# Free VLM options on OpenRouter (`eoat models --vision --free`): "nvidia/nemotron-3.5-super-vl:free", "google/gemma-4-31b-it:free"
 
 # Option B: Full-PDF transcription in one call via direct Gemini SDK (`pip install -e ".[gemini]"`)
-export GEMINI_API_KEY="..."
 eoat ingest scanned_book.pdf --backend gemini --max-cost 1.00 --force
 ```
 
@@ -205,6 +210,7 @@ You can inspect or filter those `source` / `target` (`source_lang` → `target_l
 | `eoat build` | Compile Typst PDF and/or EPUB3 (`--run`, `--mode target\|source\|bilingual` where `source` typesets recovered OCR text cleanly, `--format`, `--layout`, `--markdown-dir`) |
 | `eoat export <file>` | Export `--run` or default segments to `jsonl`, `chat-jsonl`, `golden-jsonl`, `json`, `csv`, `xml`, or `tmx` |
 | `eoat status` | Show chapter/segment completion (`--chapters`), named A/B runs comparison, glossary count, and spend |
+| `eoat models` | Browse OpenRouter models & live pricing (`--vision`, `--free`, `--search`, `--limit`, `--refresh`) |
 
 ## Docker (Slim Image, No TeX Live)
 

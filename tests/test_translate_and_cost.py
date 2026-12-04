@@ -9,7 +9,7 @@ import httpx
 import pytest
 
 from eoat.config import ProjectConfig
-from eoat.cost import BudgetExceededError, build_preflight_report
+from eoat.cost import BudgetExceededError, build_preflight_report, list_openrouter_models
 from eoat.store import GlossaryEntry, ProjectStore, Segment
 from eoat.translate.base import build_llm_messages, chunk_segments, parse_llm_response
 from eoat.translate.glossary_miner import build_glossary_chunks, mine_candidate_terms
@@ -587,3 +587,64 @@ def test_openrouter_mandatory_reasoning_fallback(tmp_path: Path) -> None:
         framing="xml",
     )
     assert "English (en) to Maltese (mt)" in msgs[1]["content"]
+
+
+def test_list_openrouter_models_and_cli_models_command(tmp_path: Path, monkeypatch) -> None:
+    from typer.testing import CliRunner
+
+    from eoat.cli import app
+
+    catalog = {
+        "data": [
+            {
+                "id": "nvidia/nemotron-3.5-super-vl:free",
+                "name": "NVIDIA Nemotron VL Free",
+                "context_length": 131072,
+                "architecture": {"input_modalities": ["text", "image"]},
+                "pricing": {"prompt": "0", "completion": "0"},
+            },
+            {
+                "id": "nvidia/nemotron-text-only:free",
+                "name": "NVIDIA Text Only Free",
+                "context_length": 65536,
+                "architecture": {"input_modalities": ["text"]},
+                "pricing": {"prompt": "0", "completion": "0"},
+            },
+            {
+                "id": "google/gemini-3.5-flash-lite",
+                "name": "Google Gemini 3.5 Flash Lite",
+                "context_length": 1000000,
+                "architecture": {"input_modalities": ["text", "image"]},
+                "pricing": {"prompt": "0.0000003", "completion": "0.0000025"},
+            },
+        ]
+    }
+    client = httpx.Client(
+        transport=httpx.MockTransport(lambda _req: httpx.Response(200, json=catalog))
+    )
+    cache_path = tmp_path / "catalog.json"
+
+    vis_free = list_openrouter_models(
+        vision_only=True,
+        free_only=True,
+        client=client,
+        cache_path=cache_path,
+    )
+    assert [m.id for m in vis_free] == ["nvidia/nemotron-3.5-super-vl:free"]
+
+    flash_hits = list_openrouter_models(search="flash", client=client, cache_path=cache_path)
+    assert len(flash_hits) == 1
+    assert flash_hits[0].prompt_per_million == pytest.approx(0.3)
+
+    # Seed EOAT_CACHE_DIR cache so `eoat models` CLI runs purely offline in test.
+    seeded_cache = tmp_path / "cli_cache" / "openrouter_models.json"
+    seeded_cache.parent.mkdir(parents=True, exist_ok=True)
+    # Pad >= 10 entries so default cache loader treats it as a full catalog.
+    padded = {"data": catalog["data"] + [{"id": f"pad/m-{i}", "pricing": {"prompt": "0.000001", "completion": "0.000001"}} for i in range(10)]}
+    seeded_cache.write_text(json.dumps(padded), encoding="utf-8")
+    monkeypatch.setenv("EOAT_CACHE_DIR", str(seeded_cache.parent))
+
+    res = CliRunner().invoke(app, ["models", "--vision", "--free"])
+    assert res.exit_code == 0
+    assert "nvidia/nemotron-3.5-super-vl:free" in res.stdout
+    assert "nemotron-text-only" not in res.stdout

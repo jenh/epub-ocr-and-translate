@@ -72,10 +72,142 @@ def looks_like_reasoning_model(model: str) -> bool:
     return any(marker in lowered for marker in markers)
 
 
+@dataclass(frozen=True)
+class OpenRouterModelInfo:
+    """Summary entry from OpenRouter `/api/v1/models` for CLI discovery."""
+
+    id: str
+    name: str
+    context_length: int | None
+    prompt_per_million: float
+    completion_per_million: float
+    input_modalities: tuple[str, ...] = ()
+
+    @property
+    def is_free(self) -> bool:
+        return self.id.endswith(":free") or (
+            self.prompt_per_million == 0.0 and self.completion_per_million == 0.0
+        )
+
+    @property
+    def supports_image(self) -> bool:
+        return "image" in self.input_modalities
+
+
 def _default_cache_path() -> Path:
     cache_root = os.environ.get("EOAT_CACHE_DIR")
     base = Path(cache_root) if cache_root else (Path.home() / ".cache" / "eoat")
     return base / "openrouter_models.json"
+
+
+def _load_openrouter_catalog(
+    *,
+    client: httpx.Client | None = None,
+    cache_path: Path | None = None,
+    ttl_seconds: int = CACHE_TTL_SECONDS,
+    raise_on_error: bool = False,
+) -> list[dict] | None:
+    """Return raw model dicts from OpenRouter cache or `/api/v1/models`."""
+    cache_file = cache_path or _default_cache_path()
+    if cache_file.exists() and ttl_seconds > 0:
+        age = time.time() - cache_file.stat().st_mtime
+        if age <= ttl_seconds:
+            try:
+                cached = json.loads(cache_file.read_text(encoding="utf-8"))
+                candidate_data = cached.get("data", [])
+                # Ignore tiny mock/corrupt default caches (< 10 entries) so real CLI runs self-heal.
+                if cache_path is not None or len(candidate_data) >= 10:
+                    return candidate_data
+            except (OSError, json.JSONDecodeError):
+                pass
+
+    owns_client = client is None
+    http = client or httpx.Client(timeout=15.0)
+    try:
+        resp = http.get(OPENROUTER_MODELS_URL)
+        resp.raise_for_status()
+        payload = resp.json()
+        models_data = payload.get("data", [])
+        try:
+            cache_file.parent.mkdir(parents=True, exist_ok=True)
+            cache_file.write_text(json.dumps(payload), encoding="utf-8")
+        except OSError:
+            pass
+        return models_data
+    except httpx.HTTPError as exc:
+        if raise_on_error:
+            raise RuntimeError(f"Could not fetch OpenRouter model catalog: {exc}") from exc
+        return None
+    finally:
+        if owns_client:
+            http.close()
+
+
+def _parse_model_pricing(entry: dict) -> ModelPricing | None:
+    pricing = entry.get("pricing") or {}
+    arch = entry.get("architecture") or {}
+    raw_mods = arch.get("input_modalities") or []
+    modalities = tuple(str(m).lower() for m in raw_mods if m)
+    try:
+        prompt_pt = float(pricing.get("prompt") or 0.0)
+        completion_pt = float(pricing.get("completion") or 0.0)
+        image_pu = float(pricing.get("image") or 0.0)
+        return ModelPricing(
+            prompt_per_token=max(0.0, prompt_pt),
+            completion_per_token=max(0.0, completion_pt),
+            image_per_unit=max(0.0, image_pu),
+            source="openrouter-live",
+            input_modalities=modalities,
+        )
+    except (TypeError, ValueError):
+        return None
+
+
+def list_openrouter_models(
+    *,
+    search: str = "",
+    free_only: bool = False,
+    vision_only: bool = False,
+    refresh: bool = False,
+    client: httpx.Client | None = None,
+    cache_path: Path | None = None,
+) -> list[OpenRouterModelInfo]:
+    """Query OpenRouter models with optional search, `:free`, and image-input filters."""
+    models_data = _load_openrouter_catalog(
+        client=client,
+        cache_path=cache_path,
+        ttl_seconds=0 if refresh else CACHE_TTL_SECONDS,
+        raise_on_error=True,
+    )
+    needle = search.strip().lower()
+    results: list[OpenRouterModelInfo] = []
+    for entry in models_data or []:
+        mid = str(entry.get("id") or "")
+        if not mid:
+            continue
+        parsed = _parse_model_pricing(entry)
+        if parsed is None:
+            continue
+        name = str(entry.get("name") or mid)
+        ctx_raw = entry.get("context_length")
+        ctx_len = int(ctx_raw) if isinstance(ctx_raw, int) else None
+        info = OpenRouterModelInfo(
+            id=mid,
+            name=name,
+            context_length=ctx_len,
+            prompt_per_million=parsed.prompt_per_token * 1_000_000,
+            completion_per_million=parsed.completion_per_token * 1_000_000,
+            input_modalities=parsed.input_modalities,
+        )
+        if free_only and not info.is_free:
+            continue
+        if vision_only and not info.supports_image:
+            continue
+        if needle and needle not in mid.lower() and needle not in name.lower():
+            continue
+        results.append(info)
+    results.sort(key=lambda m: (0 if m.is_free else 1, m.prompt_per_million, m.id))
+    return results
 
 
 def fetch_openrouter_pricing(
@@ -89,59 +221,15 @@ def fetch_openrouter_pricing(
     if model.endswith(":free"):
         return ModelPricing(0.0, 0.0, 0.0, source="openrouter-free")
 
-    cache_file = cache_path or _default_cache_path()
-    models_data: list[dict] | None = None
-
-    if cache_file.exists():
-        age = time.time() - cache_file.stat().st_mtime
-        if age <= ttl_seconds:
-            try:
-                cached = json.loads(cache_file.read_text(encoding="utf-8"))
-                candidate_data = cached.get("data", [])
-                # Ignore tiny mock/corrupt default caches (< 10 entries) so real CLI runs self-heal.
-                if cache_path is not None or len(candidate_data) >= 10:
-                    models_data = candidate_data
-            except (OSError, json.JSONDecodeError):
-                models_data = None
-
-    if models_data is None:
-        owns_client = client is None
-        http = client or httpx.Client(timeout=10.0)
-        try:
-            resp = http.get(OPENROUTER_MODELS_URL)
-            resp.raise_for_status()
-            payload = resp.json()
-            models_data = payload.get("data", [])
-            try:
-                cache_file.parent.mkdir(parents=True, exist_ok=True)
-                cache_file.write_text(json.dumps(payload), encoding="utf-8")
-            except OSError:
-                pass
-        except httpx.HTTPError:
-            return None
-        finally:
-            if owns_client:
-                http.close()
-
+    models_data = _load_openrouter_catalog(
+        client=client,
+        cache_path=cache_path,
+        ttl_seconds=ttl_seconds,
+        raise_on_error=False,
+    )
     for entry in models_data or []:
         if entry.get("id") == model:
-            pricing = entry.get("pricing") or {}
-            arch = entry.get("architecture") or {}
-            raw_mods = arch.get("input_modalities") or []
-            modalities = tuple(str(m).lower() for m in raw_mods if m)
-            try:
-                prompt_pt = float(pricing.get("prompt") or 0.0)
-                completion_pt = float(pricing.get("completion") or 0.0)
-                image_pu = float(pricing.get("image") or 0.0)
-                return ModelPricing(
-                    prompt_per_token=max(0.0, prompt_pt),
-                    completion_per_token=max(0.0, completion_pt),
-                    image_per_unit=max(0.0, image_pu),
-                    source="openrouter-live",
-                    input_modalities=modalities,
-                )
-            except (TypeError, ValueError):
-                return None
+            return _parse_model_pricing(entry)
     return None
 
 

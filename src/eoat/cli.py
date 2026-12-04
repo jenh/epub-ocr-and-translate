@@ -14,12 +14,19 @@ from rich.table import Table
 from eoat import __version__
 from eoat.build import build_epub, build_typst_pdf
 from eoat.build.epub_builder import write_chapter_markdown
-from eoat.config import DEFAULT_CONFIG_FILENAME, ProjectConfig, load_config, render_default_toml
+from eoat.config import (
+    DEFAULT_CONFIG_FILENAME,
+    ProjectConfig,
+    load_config,
+    load_dotenv,
+    render_default_toml,
+)
 from eoat.cost import (
     BudgetExceededError,
     PreflightReport,
     build_preflight_report,
     is_local_backend,
+    list_openrouter_models,
 )
 from eoat.export import ExportFormat, export_dataset
 from eoat.ingest.ocr import (
@@ -174,10 +181,29 @@ def _ensure_tesseract_ready(
     return True
 
 
+def _fail_cleanly(exc: BaseException) -> None:
+    msg = str(exc)
+    console.print(f"[red]Error:[/red] {msg}")
+    if "API_KEY" in msg:
+        console.print(
+            "[dim]Tip: Put `OPENROUTER_API_KEY=...` (or `GEMINI_API_KEY=...`) in a local `.env` "
+            "file in this folder instead of keeping it in shell history.[/dim]"
+        )
+    raise typer.Exit(1) from exc
+
+
+def _create_translator_or_exit(*args, **kwargs):
+    try:
+        return create_translator(*args, **kwargs)
+    except (RuntimeError, ValueError) as exc:
+        _fail_cleanly(exc)
+
+
 @app.callback()
 def main(
     version: bool = typer.Option(False, "--version", help="Show EOAT version and exit."),
 ) -> None:
+    load_dotenv()
     if version:
         console.print(f"eoat {__version__}")
         raise typer.Exit()
@@ -331,18 +357,22 @@ def ingest(
                 description=f"Ingesting {input_file.name} ({mode_label})",
             )
 
-        result = ingest_document_resumable(
-            input_file,
-            config,
-            store=store,
-            backend_override=backend,
-            ocr_lang_override=ocr_lang,
-            preprocess_override=preprocess,
-            vision_model_override=vision_model,
-            max_cost_usd=effective_max_cost,
-            force=force,
-            on_page=_on_page,
-        )
+        try:
+            result = ingest_document_resumable(
+                input_file,
+                config,
+                store=store,
+                backend_override=backend,
+                ocr_lang_override=ocr_lang,
+                preprocess_override=preprocess,
+                vision_model_override=vision_model,
+                max_cost_usd=effective_max_cost,
+                force=force,
+                on_page=_on_page,
+            )
+        except (RuntimeError, ValueError) as exc:
+            progress.stop()
+            _fail_cleanly(exc)
 
     if result.budget_exceeded:
         console.print(
@@ -457,7 +487,7 @@ def glossary(
     def _warn(msg: str) -> None:
         console.print(f"[yellow]Warning:[/yellow] {msg}")
 
-    translator = create_translator(
+    translator = _create_translator_or_exit(
         config,
         backend_override=backend,
         model_override=model,
@@ -646,7 +676,7 @@ def translate(
     def _warn(msg: str) -> None:
         console.print(f"[yellow]Warning:[/yellow] {msg}")
 
-    translator = create_translator(
+    translator = _create_translator_or_exit(
         config,
         backend_override=backend,
         model_override=model,
@@ -924,3 +954,46 @@ def status(
             title_ch = segs[0].chapter_title or f"Section {ch_idx}"
             ch_table.add_row(str(ch_idx), title_ch[:60], f"{done}/{len(segs)}")
         console.print(ch_table)
+
+
+@app.command()
+def models(
+    search: str = typer.Option("", "--search", "-q", help="Filter OpenRouter model IDs/names."),
+    free: bool = typer.Option(False, "--free", help="Show only `$0` `:free` models."),
+    vision: bool = typer.Option(False, "--vision", help="Show only image-capable (VLM OCR) models."),
+    limit: int = typer.Option(30, "--limit", "-n", help="Max rows to display."),
+    refresh: bool = typer.Option(False, "--refresh", help="Bypass 24h cache and fetch fresh list."),
+) -> None:
+    """List OpenRouter models with live token pricing and vision-input support."""
+    try:
+        items = list_openrouter_models(
+            search=search,
+            free_only=free,
+            vision_only=vision,
+            refresh=refresh,
+        )
+    except RuntimeError as exc:
+        _fail_cleanly(exc)
+
+    if not items:
+        console.print("[yellow]No matching OpenRouter models found.[/yellow]")
+        raise typer.Exit(0)
+
+    shown = items[: max(1, limit)]
+    table = Table(title=f"OpenRouter Models ({len(shown)} of {len(items)} matching)")
+    table.add_column("Model ID", style="cyan", no_wrap=True)
+    table.add_column("Input", style="dim")
+    table.add_column("Context", justify="right")
+    table.add_column("In $/1M", justify="right")
+    table.add_column("Out $/1M", justify="right")
+    for m in shown:
+        in_str = "[green]FREE[/green]" if m.is_free else f"${m.prompt_per_million:.3f}"
+        out_str = "[green]FREE[/green]" if m.is_free else f"${m.completion_per_million:.3f}"
+        ctx_str = f"{m.context_length:,}" if m.context_length else "-"
+        mods = ", ".join(m.input_modalities) if m.input_modalities else "text"
+        table.add_row(m.id, mods, ctx_str, in_str, out_str)
+    console.print(table)
+    if len(items) > len(shown):
+        console.print(
+            f"[dim]Showing first {len(shown)} results. Refine with `--search`, `--free`, `--vision`, or `--limit`.[/dim]"
+        )

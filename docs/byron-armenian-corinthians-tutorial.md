@@ -34,10 +34,13 @@ python3 -c "import pymupdf; d = pymupdf.open('lordbyronsarmeni00byro_bw.pdf'); d
 python3 -c "import pymupdf; d = pymupdf.open('lordbyronsarmeni00byro_bw.pdf'); d.select(range(42, 67, 2)); d.save('corinthians_byron_en.pdf', garbage=4, deflate=True)"
 ```
 
-Verify your environment has an OpenRouter key (or swap in `--backend llama-server` for translation):
+Add your OpenRouter key to a local `.env` file in your book folder (EOAT auto-loads `.env` so keys stay out of `~/.zsh_history` / `~/.bash_history`), or swap in `--backend llama-server` for offline translation:
 
 ```bash
-export OPENROUTER_API_KEY="sk-or-..."
+# Create .env in your editor and add `OPENROUTER_API_KEY=...` (avoids putting secrets in shell history)
+nano .env && chmod 600 .env
+# Or inspect live vision/free OpenRouter options anytime:
+eoat models --vision --search flash
 ```
 
 ---

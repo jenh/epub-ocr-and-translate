@@ -323,8 +323,8 @@ def build_preflight_report(
         ):
             warnings.append(
                 f"Model '{model}' only accepts {', '.join(pricing.input_modalities)} input "
-                "on OpenRouter (no image support). Try a vision model like "
-                "`nvidia/nemotron-3.5-super-vl:free`, `google/gemini-3.5-flash-lite`, or `google/gemini-3.8-flash`."
+                "on OpenRouter (no image support). Run `eoat models --vision` or pick a vision model "
+                "such as `google/gemini-3.5-flash-lite` or `google/gemini-3.8-flash`."
             )
         est_cost = (
             estimated_input_tokens * pricing.prompt_per_token

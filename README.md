@@ -9,7 +9,7 @@
 - **No multi-GB TeX Live install required:** Typst compiles 6×9" print-ready PDFs (and bilingual side-by-side / interlinear editions) in milliseconds via a single bundled binary.
 - **No `langdetect` guesswork:** Aligned segments live in `.eoat/segments.jsonl` (with XML/TMX & dataset exports), making translation runs resumable and bilingual builds trivial.
 - **Smart whole-book glossary mining:** Skips Table of Contents & copyright boilerplate, prioritizes *Dramatis Personae* / *Glossary* sections, mines dispersed proper nouns across all chapters locally in Python before calling the LLM (`--strategy auto`), and saves after every chunk.
-- **Built for constrained hardware (8 GB RAM) + safe cloud access:** Interruptible & resumable across `ingest`, `glossary`, and `translate` (`Ctrl+C` anytime, `--chapters`, `--max-batches`), XML-tagged batching tuned for small models (`llama-server --reasoning-budget 0`), OpenRouter live cost estimates, confirmation prompts, and `--max-cost` spend circuit breakers.
+- **Built for constrained hardware (8 GB RAM) + safe cloud access:** Interruptible & resumable across `ingest`, `glossary`, and `translate` (`Ctrl+C` anytime, `--chapters`, `--max-batches`), XML-tagged batching tuned for small models (`llama-server --reasoning-budget 0`), built-in `eoat models` discovery (`--free`, `--vision`, `--search`) with live OpenRouter pricing, auto-loaded `.env` keys, confirmation prompts, and `--max-cost` spend circuit breakers.
 
 ---
 
@@ -75,12 +75,14 @@ When using Option B, either keep that virtualenv activated before `cd`ing into y
 
 ## Quickstart 1: Zero-Cost Local (`llama-server` + Typst + EPUB)
 
-Start your local model server (on an 8 GB RAM machine, `-c 4096` or `-c 8192` avoids KV-cache swap while comfortably fitting EOAT's 3,000-char batches):
+Start your local OpenAI-compatible model server (e.g., `llama.cpp`'s `llama-server`, Ollama, or LM Studio). On an 8 GB RAM machine, `-c 4096` or `-c 8192` avoids KV-cache swap while comfortably fitting EOAT's 3,000-char batches:
 
 ```bash
 llama-server --models-dir ~/models --models-max 1 \
   -c 8192 --jinja --reasoning-budget 0 --port 8080
 ```
+
+> **Tip:** When running a local LLM on `http://localhost:8080/v1`, **omit `--backend` and `--model`** on `eoat glossary` and `eoat translate` — EOAT defaults to `llama-server` and auto-discovers your active model via `/v1/models` (or pass `--base-url http://localhost:11434/v1 --model <name>` for Ollama).
 
 Create a **separate working directory** for your book (so `eoat.toml`, `.eoat/`, and `dist/` don't live inside the git repo), copy your input PDF/EPUB/text file there, and run:
 
@@ -123,8 +125,9 @@ One `OPENROUTER_API_KEY` unlocks `:free` models as well as Gemini, Claude, Qwen,
 nano .env   # or: python3 -c "import getpass; open('.env','a').write('OPENROUTER_API_KEY='+getpass.getpass()+'\n')"
 chmod 600 .env
 
-# Discover free / vision / low-cost OpenRouter models and live prices
+# Discover current `:free`, vision-capable, or low-cost OpenRouter models & live prices
 eoat models --free
+eoat models --free --vision
 eoat models --vision --search flash
 
 # Check live token & cost estimate first
@@ -155,7 +158,7 @@ Tesseract is free and fast on modern prints, but struggles on **19th-century/arc
 ```bash
 # Option A: Page-by-page VLM OCR via OpenRouter (uses .env or OPENROUTER_API_KEY; resumes per page!)
 eoat ingest scanned_book.pdf --backend openrouter --vision-model "google/gemini-3.5-flash-lite" --max-cost 0.50 --force
-# Free VLM options on OpenRouter (`eoat models --vision --free`): "nvidia/nemotron-3.5-super-vl:free", "google/gemma-4-31b-it:free"
+# Browse other vision models & live prices (`:free` tiers vary in accuracy/rate limits): `eoat models --vision`
 
 # Option B: Full-PDF transcription in one call via direct Gemini SDK (`pip install -e ".[gemini]"`)
 eoat ingest scanned_book.pdf --backend gemini --max-cost 1.00 --force

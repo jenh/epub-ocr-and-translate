@@ -80,7 +80,7 @@ eoat ingest corinthians_hy.pdf \
   --max-cost 0.10
 ```
 
-> **Free alternative:** `--vision-model "nvidia/nemotron-3.5-super-vl:free"` runs page-by-page VLM OCR at `$0.00`. If `--max-cost` halts or you press `Ctrl+C`, completed pages stay saved in `.eoat/ingest_pages.jsonl`; re-run without `--force` to resume.
+> **Budget & resume notes:** All 13 pages cost roughly **$0.01** with `google/gemini-3.5-flash-lite`. If `--max-cost` halts or you press `Ctrl+C`, completed pages stay saved in `.eoat/ingest_pages.jsonl`; re-run without `--force` to resume. You can also list `:free` vision endpoints with `eoat models --vision --free` (note: free OpenRouter tiers frequently rate-limit or struggle on historical non-Latin scripts).
 
 Check the detected chapters/sections, and optionally build a clean re-typeset edition of the OCR'd Classical Armenian source (`--mode source`) to proof OCR before spending translation tokens:
 
@@ -103,7 +103,9 @@ eoat translate \
   --max-cost 0.10
 ```
 
-> Note: If a provider rejects `reasoning_budget = 0` (`"Reasoning is mandatory..."`), EOAT warns once and automatically switches to minimal/default reasoning for the rest of the run.
+> **Running a local LLM (`llama.cpp` / `llama-server`, Ollama, LM Studio)?** Omit `--backend` and `--model` on both commands (`eoat glossary` and `eoat translate`) — EOAT defaults to `llama-server` at `http://localhost:8080/v1` and auto-detects whichever model you have loaded (for Ollama, pass `--base-url http://localhost:11434/v1 --model <name>`).
+>
+> Note: If an OpenRouter provider rejects `reasoning_budget = 0` (`"Reasoning is mandatory..."`), EOAT warns once and automatically switches to minimal/default reasoning for the rest of the run.
 
 ### 4. Build target & bilingual study editions
 
@@ -167,7 +169,7 @@ eoat translate \
   --max-cost 0.10
 ```
 
-> Want `$0` translation? Use `--backend openrouter --model "google/gemma-4-31b-it:free"` or omit `--backend`/`--model` to target your local `llama-server`.
+> Want `$0` translation? Browse currently active free models with `eoat models --free` (for example `google/gemma-4-31b-it:free`) or omit `--backend` and `--model` to use your local `llama-server`.
 
 ### 4. Build the Maltese, bilingual, & clean English source editions
 

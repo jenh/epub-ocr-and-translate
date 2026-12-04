@@ -8,7 +8,7 @@
 ## Architecture Overview
 EOAT v2 is a staged, resumable Python 3.11+ package (`src/eoat/`) designed for two complementary modes:
 - **Local-first / 8 GB RAM:** PyMuPDF + Tesseract 5 (auto-installed language packs via `~/.local/share/eoat/tessdata/`) + local `llama-server --models-max 1 --reasoning-budget 0`, or offline `ctranslate2`.
-- **Fast, low-cost / free OpenRouter & Gemini:** Works out of the box with `OPENROUTER_API_KEY` across cheap (`google/gemini-3.5-flash-lite`, `google/gemini-3.8-flash`) and `:free` models (`nvidia/nemotron-3.5-super-vl:free` for VLM OCR, `google/gemma-4-31b-it:free` for text), plus optional direct Gemini (`pip install -e ".[gemini]"`).
+- **Fast, low-cost / free OpenRouter & Gemini:** Works out of the box with `OPENROUTER_API_KEY` across cheap (`google/gemini-3.5-flash-lite`, `google/gemini-3.8-flash`) and `:free` models (discoverable via `eoat models --free` / `--vision`), plus optional direct Gemini (`pip install -e ".[gemini]"`).
 
 ### Core Modules
 - [`src/eoat/config.py`](src/eoat/config.py): Pydantic models + `tomllib` loader for `eoat.toml`, zero-dependency `load_dotenv` (reads local `.env` without overriding exported env vars), plus `language_display_name` and `format_lang_prompt` (mapping ISO codes like `hy` → `Armenian (hy)`, `mt` → `Maltese (mt)`). Defaults: `ocr_lang = "auto"`, `preprocess = "auto"`, `skip_source_toc = true`, `context_budget_chars = 3000`, `max_segments_per_batch = 8`, `timeout_seconds = 300.0`, optional `max_cost_usd` across both `IngestConfig` and `TranslateConfig`.

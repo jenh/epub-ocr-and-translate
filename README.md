@@ -4,6 +4,13 @@
 
 **Local-first, zero-cost-friendly toolkit to ingest scanned or digital PDFs/EPUBs, translate them with local LLMs (`llama-server` / Ollama), OpenRouter, offline NMT (`ctranslate2`), or Gemini, publish clean EPUB3 and Typst PDFs (including bilingual editions), and export structured JSONL / XML / golden-prompt datasets.**
 
+## Cool New Features
+- **Run `$0` against local models (`llama-server`, Ollama, LM Studio):** Omit `--backend` and `--model` to auto-discover whatever model you're running locally (tuned for 8 GB RAM hosts with `--reasoning-budget 0` and compact XML-tagged batches).
+- **`--dry-run` cost & token estimates on every stage:** Preview page/chunk/segment counts, estimated input/output tokens, live OpenRouter spend, vision-compatibility checks, and active `--max-cost` circuit breakers across `ingest`, `glossary`, and `translate` before spending a cent.
+- **Built-in free & vision model search (`eoat models`):** Browse OpenRouter's live catalog right from your CLI (`eoat models --free`, `eoat models --vision --search flash`) to spot `$0` `:free` endpoints, image-capable VLM OCR models, context lengths, and per-1M token rates.
+- **Archival-grade VLM OCR + script-mismatch detection:** Automatically catches wrong-language legacy PDF text layers (such as Latin OCR over Armenian scans), falls back to page-checkpointed Vision LLM OCR when historical fonts/borders trip up Tesseract, and resumes mid-book after `Ctrl+C` or `--max-cost`.
+- **Target, bilingual, & `--mode source` publishing + eval exports:** Compile clean EPUB3s and 6×9" Typst PDFs (`interlinear`, `side-by-side`, or re-typeset `--mode source` archival editions), A/B test models via `--run <name>`, and grab aligned `lang:lang` strings straight from `.eoat/segments.jsonl` or `eoat export` (`golden-jsonl`, `chat-jsonl`, `tmx`, `xml`).
+
 ## What Changed in v2
 - **No ImageMagick / `policy.xml` / Poppler / GNU `sed` hacks:** PyMuPDF extracts native PDF text layers directly, detects garbled legacy OCR layers automatically, applies fast grayscale/contrast cleanup (`--preprocess`), auto-maps Tesseract language codes from `source_lang`, and checkpoints pages so `ingest` is resumable.
 - **No multi-GB TeX Live install required:** Typst compiles 6×9" print-ready PDFs (and bilingual side-by-side / interlinear editions) in milliseconds via a single bundled binary.

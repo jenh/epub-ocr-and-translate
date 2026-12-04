@@ -1,0 +1,15 @@
+# Keep Docker build context tiny (only package metadata, source, and templates)
+*
+!pyproject.toml
+!README.md
+!LICENSE
+!src/
+!src/**
+!templates/
+!templates/**
+
+# Never ship caches or editor swapfiles inside layers
+**/__pycache__/
+**/*.py[cod]
+**/*.swp
+**/*.swo

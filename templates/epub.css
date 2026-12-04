@@ -868,3 +868,50 @@ span[lang=ar] { font-size:larger; }
 	margin-bottom:1em;
 	text-indent:0;
 }
+
+/* EOAT v2 Bilingual Editions */
+.bilingual-pair {
+	margin-bottom: 1.1em;
+}
+.bilingual-source {
+	color: #555;
+	font-size: 0.92em;
+	font-style: italic;
+	margin-bottom: 0.25em;
+	text-indent: 0 !important;
+}
+.bilingual-target {
+	margin-top: 0;
+	text-indent: 0 !important;
+}
+table.bilingual-grid {
+	width: 100%;
+	border-collapse: collapse;
+	margin: 0.5em 0;
+}
+table.bilingual-grid td {
+	width: 50%;
+	vertical-align: top;
+	padding: 0.45em 0.6em;
+	border-bottom: 1px solid #e5e5e5;
+}
+table.bilingual-grid td.src {
+	color: #555;
+	font-size: 0.92em;
+}
+@media (prefers-color-scheme: dark) {
+	body {
+		background-color: #16181a;
+		color: #e6e6e6;
+	}
+	a, a:link, a:visited {
+		color: #9ecbff;
+	}
+	.bilingual-source,
+	table.bilingual-grid td.src {
+		color: #a8b0b9;
+	}
+	table.bilingual-grid td {
+		border-bottom-color: #2e3338;
+	}
+}

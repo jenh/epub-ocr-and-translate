@@ -1,78 +1,49 @@
-# Quick and basic script to send PDF as context to Gemini 1.5 Pro
-# with google-generativeai and ask some questions about it.
+#!/usr/bin/env python3
+"""Query a PDF (including scanned books) with Gemini via `google-genai` or local `llama-server`."""
 
-# Usage:
-#
-# python3 gemini-process.py /path/to/book_en.pdf "List all characters and their descriptions in a csv table"
+from __future__ import annotations
 
-from pathlib import Path
-import hashlib
-import google.generativeai as genai
-import sys
+import argparse
 import os
-import PyPDF2
+from pathlib import Path
 
-genai.configure(api_key=os.environ["GEMINI_API_KEY"])
 
-user_input = sys.argv[2]
-pdf_file = sys.argv[1]
+def main() -> None:
+    parser = argparse.ArgumentParser(
+        description="Analyze or ask questions about a PDF using Gemini (google-genai)."
+    )
+    parser.add_argument("pdf_file", type=Path, help="Path to the PDF file.")
+    parser.add_argument("prompt", help="Question or instruction for the document.")
+    parser.add_argument(
+        "--model",
+        default="gemini-4-hydrogen",
+        help="Gemini model name (default: gemini-4-hydrogen).",
+    )
+    args = parser.parse_args()
 
-# Set up the model
-generation_config = {
-  "temperature": 1,
-  "top_p": 0.95,
-  "top_k": 0,
-  "max_output_tokens": 8192,
-}
+    try:
+        from google import genai
+    except ImportError as exc:
+        raise SystemExit("Install `google-genai`: `pip install -U google-genai`") from exc
 
-safety_settings = [
-  {
-    "category": "HARM_CATEGORY_HARASSMENT",
-    "threshold": "BLOCK_MEDIUM_AND_ABOVE"
-  },
-  {
-    "category": "HARM_CATEGORY_HATE_SPEECH",
-    "threshold": "BLOCK_MEDIUM_AND_ABOVE"
-  },
-  {
-    "category": "HARM_CATEGORY_SEXUALLY_EXPLICIT",
-    "threshold": "BLOCK_MEDIUM_AND_ABOVE"
-  },
-  {
-    "category": "HARM_CATEGORY_DANGEROUS_CONTENT",
-    "threshold": "BLOCK_MEDIUM_AND_ABOVE"
-  },
-]
+    if not os.environ.get("GEMINI_API_KEY"):
+        raise SystemExit("Set GEMINI_API_KEY in your environment.")
 
-model = genai.GenerativeModel(model_name="gemini-1.5-pro-latest",
-                              generation_config=generation_config,
-                              safety_settings=safety_settings)
+    client = genai.Client()
+    uploaded = client.files.upload(file=str(args.pdf_file))
+    try:
+        interaction = client.interactions.create(
+            model=args.model,
+            input=[
+                {"type": "document", "uri": uploaded.uri, "mime_type": "application/pdf"},
+                {"type": "text", "text": args.prompt},
+            ],
+        )
+        print(interaction.output_text or "")
+    finally:
+        if getattr(uploaded, "name", None):
+            client.files.delete(name=uploaded.name)
 
-def extract_pdf_pages(pathname: str) -> list[str]:
-  """Extracts text from a PDF and returns a list of pages.
 
-  Args:
-      pathname: Path to the PDF file.
-
-  Returns:
-      A list of strings representing the extracted text content from each page.
-  """
-
-  parts = []
-  with open(pathname, 'rb') as pdf_file:
-    pdf_reader = PyPDF2.PdfReader(pdf_file)
-    for page_num in range(len(pdf_reader.pages)):
-      page = pdf_reader.pages[page_num]
-      text = page.extract_text()
-      parts.append(text)
-  return parts
-
-convo = model.start_chat(history=[
-  {
-    "role": "user",
-    "parts": extract_pdf_pages(pdf_file)
-  },
-])
-
-convo.send_message(user_input)
-print(convo.last.text)
+if __name__ == "__main__":
+    main()

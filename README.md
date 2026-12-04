@@ -1,135 +1,231 @@
-# epub-ocr-and-translate
+# epub-ocr-and-translate (`eoat` v2)
 
-### An in-progress set of tools for creating epubs in multiple languages
+> **Branch note:** `main` is EOAT v2. The original 2018–2019 OpenNMT-py + bash v1 release remains preserved on `master` / `v1-legacy` (tag `v1.0.0`) and archived under [`legacy/`](legacy/README.md).
 
-Scripts to scan a PDF, auto-translate, process, and create epub and PDF output. Getting the dependencies in order can be tricky (a working image can be obtained via ``docker pull jenh/eoat:v2
-`` -- apologize for the size, but it's got all of texlive inside...).
+**Local-first, zero-cost-friendly toolkit to ingest scanned or digital PDFs/EPUBs, translate them with local LLMs (`llama-server` / Ollama), OpenRouter, offline NMT (`ctranslate2`), or Gemini, publish clean EPUB3 and Typst PDFs (including bilingual editions), and export structured JSONL / XML / golden-prompt datasets.**
 
-## Dependencies:
-- Python, most scripts have been tested with 2.7 and 3.6; some of the onmt-helper scripts require Python 3.6. Non-built-in modules used include: google.cloud guess_language pycountry. guess_language won't detect properly unless you also install pyenchant (Fedora or Ubuntu packages are fine) and guess-language-spirit. requirements.txt shows my EC2 instance's pip freeze output
-- ImageMagick (also, open /etc/ImageMagick-6/policy.xml and change the "rights" for PDF from "none" to "read|write")
-- poppler-utils
-- tesseract
-- For translation, if using Google Translate, Google Translate API (`pip install gcloud google-cloud-translate` with GOOGLE\_APPLICATION\_CREDENTIALS in your env) and Python module or [translate-shell](https://github.com/soimort/translate-shell). If using Amazon Translate, the latest version of boto3 with API and region configured (`aws configure`).
-- texlive with xetex: Recommend installing the entire CTAN distribution (i.e., not using yum or apt-get but using the instructions from https://www.tug.org/texlive/quickinstall.html) and do this *before* installing pandoc
-- pandoc 2.8
-- ebook-viewer (optional; to view output)
-- For LaTeX, applicable language packs (for example, you'll need to `sudo apt install texlive-lang-cyrillic` for russian, `texlive-lang-spanish` for Spanish, etc)
-- epubcheck & kindlegen (optional, if you're planning on generating Kindle deliverables)
+## What Changed in v2
+- **No ImageMagick / `policy.xml` / Poppler / GNU `sed` hacks:** PyMuPDF extracts native PDF text layers directly, detects garbled legacy OCR layers automatically, applies fast grayscale/contrast cleanup (`--preprocess`), auto-maps Tesseract language codes from `source_lang`, and checkpoints pages so `ingest` is resumable.
+- **No multi-GB TeX Live install required:** Typst compiles 6×9" print-ready PDFs (and bilingual side-by-side / interlinear editions) in milliseconds via a single bundled binary.
+- **No `langdetect` guesswork:** Aligned segments live in `.eoat/segments.jsonl` (with XML/TMX & dataset exports), making translation runs resumable and bilingual builds trivial.
+- **Smart whole-book glossary mining:** Skips Table of Contents & copyright boilerplate, prioritizes *Dramatis Personae* / *Glossary* sections, mines dispersed proper nouns across all chapters locally in Python before calling the LLM (`--strategy auto`), and saves after every chunk.
+- **Built for constrained hardware (8 GB RAM) + safe cloud access:** Interruptible & resumable across `ingest`, `glossary`, and `translate` (`Ctrl+C` anytime, `--chapters`, `--max-batches`), XML-tagged batching tuned for small models (`llama-server --reasoning-budget 0`), OpenRouter live cost estimates, confirmation prompts, and `--max-cost` spend circuit breakers.
 
-## Quick Start
+---
 
-1. Clone the project: 
-  
-   git clone https://github.com/jenh/epub-ocr-and-translate
+## Install
 
-2. Install the tools: 
-  
-   cd epub-ocr-and-translate && sudo sh install.sh
+Requires Python 3.11+ (and `tesseract` only if OCR-ing scanned PDFs—`eoat init --install-ocr` checks, installs/downloads lightweight language packs, and verifies Tesseract automatically).
 
-3. Create a working directory:
+### Supported Platforms
+- **macOS:** Supported natively (`brew install tesseract`).
+- **Linux (Debian / Ubuntu & RHEL / CentOS / Fedora):** Supported natively (`sudo apt-get install -y tesseract-ocr` on Debian/Ubuntu; `sudo dnf install -y tesseract` or `yum` + EPEL on RHEL/CentOS). Missing language packs are downloaded user-locally to `~/.local/share/eoat/tessdata/` with no `sudo` needed.
+- **Windows:** Use the **Ubuntu shell via WSL2** (`wsl --install -d Ubuntu`) and follow the Debian/Ubuntu instructions.
 
-   mkdir my\_working\_directory
+Clone the repo (`main` is v2; for the archived 2018 v1 scripts check out `v1-legacy` or tag `v1.0.0`):
 
-4. Copy the PDF you want to process into your working directory:
+```bash
+git clone https://github.com/jenh/epub-ocr-and-translate
+cd epub-ocr-and-translate
+```
 
-    cd my\_working\_directory && cp /path/to/my/input.pdf . 
+### Option A: Global CLI with `pipx` or `uv` (Recommended)
 
-5. Run eoat-tool ocr:
+Installing via `pipx` or `uv` puts `eoat` on your `PATH` so you can run it from **any separate book working directory** (not inside the git repo):
 
-    eoat-tool ocr input.pdf eng 
+```bash
+# Using pipx (run `pipx ensurepath` once if ~/.local/bin isn't in PATH):
+pipx install -e .
 
-    (where eng is the [three letter language code](https://www.loc.gov/standards/iso639-2/php/code_list.php) of your source doc).
+# Or using uv:
+uv tool install -e .
 
-6. Translate the OCRed output:
+# Optional extras (e.g., direct Gemini SDK, offline CTranslate2, or Cloud MT):
+# pipx install -e ".[gemini]"
+# pipx install -e ".[nmt]"
+# pipx install -e ".[cloud]"
+```
 
-    eoat-tool trans -i output-from-step-five.txt -s en -t fr
+### Option B: Local `.venv` inside the repo
 
-7. Split the translated files into chapter files:
+If you prefer a repo-local virtualenv instead of `pipx`/`uv`:
 
-    eoat-tool split -i output-from-step-six.2lang.md -d "CHAPTER"
+```bash
+python3 -m venv .venv
+source .venv/bin/activate
+pip install -e .
+```
 
-8. Run the make tool to add metadata and create Makefiles to be used for PDF and epub creation:
+When using Option B, either keep that virtualenv activated before `cd`ing into your book folder, or invoke `/path/to/epub-ocr-and-translate/.venv/bin/eoat` directly from your book folder.
 
-   eoat-tool make
+---
 
-9. Edit variables.yaml with your intended metadata.
+## Tutorials
 
-10. Build your deliverables:
+- **[Classical Armenian → English & Byron's English → Maltese](docs/byron-armenian-corinthians-tutorial.md):** Step-by-step walkthrough splitting a facing-page 1819 Venice scan (*Epistle of the Corinthians*), running VLM OCR on Classical Armenian (`hy → en`), translating Byron's English into Maltese (`en → mt`), and comparing runs with `--run`.
 
-    eoat-tool build fr 
+---
 
-    (where fr is the two letter language code of the translation you want to epub/PDF)
+## Choosing Local vs. Cloud (`OpenRouter` / `Gemini`)
 
-## Standard workflow:
+- **OpenRouter (Fastest, Pennies per Book):** Calling hosted models via `OPENROUTER_API_KEY` is usually **much faster** — an entire 13-page archival pamphlet runs end-to-end (VLM OCR + glossary + translation) for around **$0.02–$0.03** on cheap models like `google/gemini-3.5-flash-lite` (less than a tenth of a cent per batch/page!), or **$0.00** on `:free` models (subject to rate limits).
+- **100% Local (`llama-server` + Tesseract + Typst):** Runs completely offline with zero API spend and total privacy — ideal if you have the hardware, time, and want everything local.
 
-1. OCR a PDF with `eoat-ocr.sh`
+---
 
-    Given a PDF file, OCR and clean it up a little. Requires ImageMagick, tesseract, pdfinfo/pdfseparate. 
+## Quickstart 1: Zero-Cost Local (`llama-server` + Typst + EPUB)
 
-    **Usage**: 
+Start your local model server (on an 8 GB RAM machine, `-c 4096` or `-c 8192` avoids KV-cache swap while comfortably fitting EOAT's 3,000-char batches):
 
-    `sh eoat-ocr.sh filename.pdf eng`
+```bash
+llama-server --models-dir ~/models --models-max 1 \
+  -c 8192 --jinja --reasoning-budget 0 --port 8080
+```
 
-    where `eng` is the three letter language code of the source document. See list [here](http://www.loc.gov/standards/iso639-2/php/code_list.php). Source language document is very important! Note that this may take awhile, depending on the number of pages in your PDF. 
+Create a **separate working directory** for your book (so `eoat.toml`, `.eoat/`, and `dist/` don't live inside the git repo), copy your input PDF/EPUB/text file there, and run:
 
-2. Translate a file with `eoat-trans.py`
+```bash
+mkdir ~/my-book && cd ~/my-book
+cp /path/to/input.pdf .
 
-    `eoat-trans.py` uses Google's Translate API, which costs $, [`translate-shell`](https://github.com/soimort/translate-shell), which is awesome, but you can and will get blocked by translation engines, so it's not great for large texts (but you *can* specify google, bing, yandex, etc), or Amazon Translate (free for 2M characters, then $). WARNING! translate-shell with many of the engines, even Google, can be unreliable because engines WILL block you after a certain number of characters. For important work, Google Cloud API is still unfortunately your best bet, though pricey, like $10/million characters. You can also now use OpenNMT Simple REST Server as an input, the script assumes it's running locally if you set the engine to opennmt.
+# 1. Initialize eoat.toml in this book directory (also checks/installs Tesseract + language pack if needed)
+eoat init --source-lang ru --target-lang en --title "My Book" --author "Author Name" --install-ocr
 
-    **Usage for eoat-trans.py:** `python eoat-trans.py -i source_text_file -s two-letter-source_lang -t two-letter-target_lang [-e trans|gcloud] [-w wait_seconds]`
+# 2. Ingest PDF / EPUB / MD / TXT (auto-detects native text, garbled OCR layers, scanned pages, and OCR language)
+eoat ingest input.pdf
 
+# 3. Inspect detected sections/chapters (optional)
+eoat status --chapters
 
-    -e is optional, uses translate-shell by default. There's a default two second wait between translation requests, you can change this with -w.
+# 4. Optional: extract recurring character/term glossary (skips TOC; Ctrl+C saves partial progress)
+eoat glossary
 
-3. Cut files into individual markdown files for each chapter using ``eoat-split.py``
-   
-    **Usage:** 
-    
-    `python eoat-split.py -i filename.txt -d CHAPTER` 
-    
-    (where CHAPTER is the chapter-delimiter; accepts UTF-8, so you can use other languages where necessary. For example, if your source text is Russian, you could use "Глава"). 
+# 5. Preview chunk count and $0.00 dry-run report, then translate (Ctrl+C anytime to pause & resume!)
+eoat translate --dry-run
+eoat translate --chapters 1     # Or omit --chapters to translate everything
 
-4. Edit markdown output as needed. This is probably the hardest part. Good luck! You may want to skip this and run the other steps to see how much more post-processing work you've got to do. 
+# 6. Build target EPUB3 + Typst PDF, a bilingual study edition, or a re-typeset source edition
+eoat build --mode target --format both
+eoat build --mode bilingual --layout side-by-side --format both
+eoat build --mode source --format both   # Clean EPUB/PDF of the recovered source text (great for proofing OCR!)
+```
 
-5. Build a Makefile that will generate your epub and PDF files from your Markdown source with `eoat-make.py`
+Deliverables are written to `dist/` (`book_en.epub`, `book_en.pdf`, `book_bilingual.epub`, `book_bilingual.pdf`, `book_source.epub`, `book_source.pdf`).
 
-    Creates a make file that will output epub and PDF, gathering all *.md files in the current directory. Requires xetex and pandoc. And ebook-viewer if you want to pop open the output. You should only have to run this once; if you run it again at some point, make sure you've deleted all autogenerated *lang*md files created using step 6.
+---
 
-    **Usage:** `python eoat-make.py`
+## Quickstart 2: OpenRouter (Free Models, Gemini, Claude, etc.) with Spend Guardrails
 
-6. Create PDF and epub files using `eoat-build.sh`
+One `OPENROUTER_API_KEY` unlocks `:free` models as well as Gemini, Claude, Qwen, and DeepSeek, with live pricing lookup before you spend a cent:
 
-    **Usage:** `sh eoat-build.sh two_letter_lang`
+```bash
+export OPENROUTER_API_KEY="sk-or-..."
 
-    `eoat-build.sh` requires `eoat-printlang.py`, which can also be used in standalone mode. It takes a master file that contains two languages, like:
+# Check live token & cost estimate first
+eoat translate --backend openrouter --model "google/gemini-3.8-flash" --dry-run
 
-        Это по русски
+# Run with a hard $2.00 circuit breaker (checkpoints every batch to .eoat/segments.jsonl)
+eoat translate --backend openrouter --model "google/gemini-3.8-flash" --max-cost 2.00
 
-        This is in English
+# Or use a free-tier model:
+eoat translate --backend openrouter --model "google/gemma-4-31b-it:free"
+```
 
-        Это по русски
+Models whose endpoints require reasoning (such as `google/gemini-3.5-flash-lite`) automatically fall back cleanly from `--reasoning-budget 0` with a one-time warning instead of failing with HTTP 400.
 
-        This is in English
+For direct Gemini PDF understanding (native multimodal PDF transcription) or Gemini translation, install the optional `[gemini]` extra first (`pip install -e ".[gemini]"`):
 
-    And exports the language you specify. Usage is ``python eoat-printlang.py input_file two_letter_lang_code``
+```bash
+export GEMINI_API_KEY="..."
+eoat ingest scanned_book.pdf --backend gemini --max-cost 1.00
+eoat translate --backend gemini --model gemini-4-hydrogen --max-cost 5.00
+```
 
-## Other scripts:
+### When Tesseract Isn't Giving Good Results (VLM / LLM OCR)
 
-- eoat-cleanup.sh: The file cleanup components from eoat-ocr.sh without the ocr part.
+Tesseract is free and fast on modern prints, but struggles on **19th-century/archival typefaces, italic scripts, ornate page borders, low-DPI scans, dense diacritics, or mixed-script pages**. `eoat ingest` automatically flags wrong-script legacy OCR layers on scanned PDFs and prints a tip if Tesseract output still looks noisy; when that happens, switch to a multimodal Vision LLM with a `--max-cost` cap:
 
-- eoat-corpusclean.py: Utility to clean lines that match a provided regex from two language corpus training files. Useful if you're plugging OpenNMT into your system.
+```bash
+# Option A: Page-by-page VLM OCR via OpenRouter (no extra Python packages needed; resumes per page!)
+export OPENROUTER_API_KEY="sk-or-..."
+eoat ingest scanned_book.pdf --backend openrouter --vision-model "google/gemini-3.5-flash-lite" --max-cost 0.50 --force
+# Free VLM options on OpenRouter: "nvidia/nemotron-3.5-super-vl:free" or "google/gemma-4-31b-it:free"
 
-- eoat-expandlang.py: Utility to feed back a babel-friendly language package name when provided a two-letter language code (used by eoat-build). 
+# Option B: Full-PDF transcription in one call via direct Gemini SDK (`pip install -e ".[gemini]"`)
+export GEMINI_API_KEY="..."
+eoat ingest scanned_book.pdf --backend gemini --max-cost 1.00 --force
+```
 
-- eoat-install.sh: Installs these scripts to /opt and symlinks to /usr/bin so that you can run from any working directory.
+OpenRouter VLM OCR checkpoints each completed page in `.eoat/ingest_pages.jsonl`, so if `--max-cost` stops partway through or you hit `Ctrl+C`, re-running `eoat ingest` (without `--force`) resumes from the next page without re-paying for completed pages. (`--backend gemini` uploads the whole PDF in one call.)
 
-- eoat-printlang.py: Given a filename and language code, searches file for language that matches the language code and exports into a new file. Used by eoat-build.
+---
 
-- eoat-process.sh: A basic translator in bash, just runs translate-shell. For translations, eoat-trans.py has more extensibility and features, but sometimes you just need to do a quick run.
+## Quickstart 3: A/B Model Testing & Eval Datasets (`--run`, JSONL, XML/TMX)
 
-- eoat-tool.py: Wrapper script for the basic core building tools.
+Ingest and build your glossary **once**, then compare multiple models side-by-side inside the same directory using `--run <name>` (isolating `.eoat/runs/<name>/` and `dist/<name>/` while sharing `eoat.toml`, `.eoat/glossary.json`, and ingested source segments; pass `--run <name>` to `eoat glossary` as well if you want per-run glossaries):
 
-- eoat-uninstall.sh: Uninstalls eoat-tools from /opt/ and unlinks eoat utilities /usr/bin.
+```bash
+# Run two models in parallel against the same ingested book & glossary
+eoat translate --run local-qwen --chapters 1
+eoat translate --run gemini-flash --backend openrouter --model "google/gemini-3.8-flash" --chapters 1 --max-cost 0.50
 
-- onmt-helpers directory: Assistive scripts that may help if you're using your own translation engine with OpenNMT-py. 
+# Compare completion, tokens, and spend side-by-side
+eoat status
+
+# Build separate deliverables (written to dist/<run>/)
+eoat build --run gemini-flash --mode bilingual --layout side-by-side --format both
+
+# Export aligned source/target pairs for evals, golden prompts, fine-tuning, or CAT tools
+eoat export dist/eval_flash.jsonl --run gemini-flash --format golden-jsonl --min-chars 20
+eoat export dist/tuning_chat.jsonl --format chat-jsonl
+eoat export dist/memory.tmx --format tmx
+eoat export dist/book.xml --format xml --include-untranslated
+```
+
+### Where Your `lang:lang` Pairs Live (`.eoat/segments.jsonl`)
+
+If you primarily want the aligned source/target strings for **evals, benchmarks, or fine-tuning**, every ingested and translated segment is stored directly as one JSON object per line in **`.eoat/segments.jsonl`** (and **`.eoat/runs/<name>/segments.jsonl`** for `--run <name>` runs):
+
+```json
+{"id":"ch002-p0001","chapter_index":2,"chapter_title":"...","seq":1,"kind":"paragraph","page":1,"source":"...","source_lang":"hy","target":"...","target_lang":"en","backend":"openrouter","model":"google/gemini-3.5-flash-lite","input_tokens":90,"output_tokens":45,"cost_usd":0.00014}
+```
+
+You can inspect or filter those `source` / `target` (`source_lang` → `target_lang`) pairs straight from `.eoat/segments.jsonl` with Python/`jq`, or use `eoat export` above to convert them into `golden-jsonl`, `chat-jsonl`, `tmx`, `xml`, or `csv`.
+
+---
+
+## Commands Overview
+
+| Command | Purpose |
+|---|---|
+| `eoat init` | Create starter `eoat.toml` project config (with optional `--install-ocr` check/download/smoke-test) |
+| `eoat ingest <file>` | Extract/OCR PDF, EPUB, MD, or TXT with script/garble detection, contrast cleanup, VLM OCR (`--backend openrouter\|gemini`), `--max-cost`, and page checkpoints |
+| `eoat glossary` | Mine & extract character/term glossary (`--strategy`, `--run`, `--max-cost`, `--dry-run`, saves every chunk) |
+| `eoat translate` | Translate pending segments (`--run`, `--chapters`, `--max-batches`, `--timeout`, `--dry-run`, `--max-cost`, `Ctrl+C` resume) |
+| `eoat build` | Compile Typst PDF and/or EPUB3 (`--run`, `--mode target\|source\|bilingual` where `source` typesets recovered OCR text cleanly, `--format`, `--layout`, `--markdown-dir`) |
+| `eoat export <file>` | Export `--run` or default segments to `jsonl`, `chat-jsonl`, `golden-jsonl`, `json`, `csv`, `xml`, or `tmx` |
+| `eoat status` | Show chapter/segment completion (`--chapters`), named A/B runs comparison, glossary count, and spend |
+
+## Docker (Slim Image, No TeX Live)
+
+```bash
+docker build -t eoat:v2 .
+# Optional: include the direct Gemini SDK extra in the image
+# docker build --build-arg EXTRAS="[gemini]" -t eoat:v2 .
+
+# Run from inside an initialized book working directory (run `eoat init` first so `source_lang` is set):
+docker run --rm -v "$PWD:/books" \
+  -e OPENROUTER_API_KEY \
+  eoat:v2 translate --backend openrouter --model "google/gemini-3.8-flash" --dry-run
+
+# Quick OCR preflight on any mounted folder:
+docker run --rm -v "$PWD:/books" eoat:v2 ingest input.pdf --dry-run
+
+# Connecting to a local llama-server running on the host:
+# - Linux: pass `--network host`
+# - macOS / Windows Docker Desktop: pass `--base-url http://host.docker.internal:8080/v1`
+```
+
+## Helper Scripts (`llm-helpers/`)
+- `llm-helpers/gemini-process.py`: Query a PDF directly using `google-genai` (`gemini-4-hydrogen`) with native PDF upload.
+- `llm-helpers/create-dataset.py`: CLI wrapper around `eoat export` for golden-prompt / tuning dataset generation.

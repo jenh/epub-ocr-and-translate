@@ -1,0 +1,589 @@
+"""Tests for LLM translation framing, OpenRouter/llama-server mocks, and cost guardrails."""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+
+import httpx
+import pytest
+
+from eoat.config import ProjectConfig
+from eoat.cost import BudgetExceededError, build_preflight_report
+from eoat.store import GlossaryEntry, ProjectStore, Segment
+from eoat.translate.base import build_llm_messages, chunk_segments, parse_llm_response
+from eoat.translate.glossary_miner import build_glossary_chunks, mine_candidate_terms
+from eoat.translate.openai_compat import OPENROUTER_BASE_URL, OpenAICompatTranslator
+from eoat.translate.runner import (
+    parse_chapter_selection,
+    run_glossary_extraction,
+    run_translation,
+)
+
+
+def test_chunk_segments_respects_chapters_and_budget() -> None:
+    segs = [
+        Segment(id="ch1-0", chapter_index=1, seq=0, source="a" * 300),
+        Segment(id="ch1-1", chapter_index=1, seq=1, source="b" * 300),
+        Segment(id="ch2-0", chapter_index=2, seq=0, source="c" * 300),
+    ]
+    batches = chunk_segments(segs, context_budget_chars=500, max_segments_per_batch=10)
+    assert len(batches) == 3  # ch1-0 | ch1-1 (budget) | ch2-0 (chapter boundary)
+
+
+def test_parse_xml_and_json_responses() -> None:
+    xml_reply = '```xml\n<segments>\n<seg id="s1" kind="paragraph">Hello &amp; welcome</seg>\n</segments>\n```'
+    assert parse_llm_response(xml_reply, ["s1"], framing="xml") == {"s1": "Hello & welcome"}
+
+    # Single-segment fallback strips leaked <segments>/<seg> wrappers even if id attribute is mangled
+    mangled_single = '<segments>\n<seg kind="paragraph">Cleaned single</seg>\n</segments>'
+    assert parse_llm_response(mangled_single, ["s1"], framing="xml") == {"s1": "Cleaned single"}
+
+    json_reply = '```json\n{"translations": [{"id": "s1", "text": "Bonjour"}]}\n```'
+    assert parse_llm_response(json_reply, ["s1"], framing="json") == {"s1": "Bonjour"}
+
+
+def test_llama_server_autodiscovery_and_resumable_checkpointing(tmp_path: Path) -> None:
+    captured_payloads: list[dict] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/v1/models":
+            return httpx.Response(200, json={"data": [{"id": "qwen3-4b-q4"}]})
+        if request.url.path == "/v1/chat/completions":
+            body = json.loads(request.content.decode("utf-8"))
+            captured_payloads.append(body)
+            return httpx.Response(
+                200,
+                json={
+                    "choices": [
+                        {
+                            "message": {
+                                "content": '<segments><seg id="ch001-p0001">Translated line</seg></segments>'
+                            }
+                        }
+                    ],
+                    "usage": {"prompt_tokens": 40, "completion_tokens": 12},
+                },
+            )
+        return httpx.Response(404)
+
+    client = httpx.Client(transport=httpx.MockTransport(handler))
+    store = ProjectStore(tmp_path)
+    store.save_segments(
+        [
+            Segment(
+                id="ch001-p0000",
+                chapter_index=1,
+                seq=0,
+                source="Already done",
+                target="Ya hecho",
+            ),
+            Segment(id="ch001-p0001", chapter_index=1, seq=1, source="Pending line"),
+        ]
+    )
+    store.save_glossary([GlossaryEntry(source_term="Pending", target_term="Pendiente")])
+
+    cfg = ProjectConfig(source_lang="en", target_lang="es")
+    translator = OpenAICompatTranslator(
+        backend_name="llama-server",
+        base_url="http://localhost:8080/v1",
+        model="",
+        reasoning_budget=0,
+        http_client=client,
+    )
+    assert translator.model_name == "qwen3-4b-q4"
+
+    updated, run_cost = run_translation(store, cfg, translator)
+    assert run_cost == 0.0
+    assert updated[0].target == "Ya hecho"  # Resumed without re-translating
+    assert updated[1].target == "Translated line"
+    assert captured_payloads[0]["chat_template_kwargs"] == {"enable_thinking": False}
+
+
+def test_openrouter_live_pricing_and_budget_breaker(tmp_path: Path) -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        if str(request.url) == "https://openrouter.ai/api/v1/models":
+            return httpx.Response(
+                200,
+                json={
+                    "data": [
+                        {
+                            "id": "anthropic/claude-test",
+                            "pricing": {"prompt": "0.000003", "completion": "0.000015", "image": "0"},
+                        },
+                        {
+                            "id": "nvidia/text-only-test",
+                            "architecture": {"input_modalities": ["text"]},
+                            "pricing": {"prompt": "0.000001", "completion": "0.000002", "image": "0"},
+                        },
+                    ]
+                },
+            )
+        if request.url.path == "/api/v1/chat/completions":
+            body = json.loads(request.content.decode("utf-8"))
+            assert body["reasoning"] == {"effort": "none", "exclude": True}
+            user_text = body["messages"][1]["content"]
+            seg_id = "ch001-p0000" if "ch001-p0000" in user_text else "ch001-p0001"
+            return httpx.Response(
+                200,
+                json={
+                    "choices": [
+                        {"message": {"content": f'<segments><seg id="{seg_id}">OK</seg></segments>'}}
+                    ],
+                    "usage": {"prompt_tokens": 100, "completion_tokens": 20, "cost": 0.05},
+                },
+            )
+        return httpx.Response(404)
+
+    client = httpx.Client(transport=httpx.MockTransport(handler))
+    cache_path = tmp_path / "models_cache.json"
+
+    report = build_preflight_report(
+        stage="translate",
+        backend="openrouter",
+        model="anthropic/claude-test",
+        item_label="segments",
+        item_count=10,
+        estimated_input_tokens=1000,
+        estimated_output_tokens=1000,
+        http_client=client,
+        cache_path=cache_path,
+    )
+    assert report.estimated_cost_usd == pytest.approx(0.018, rel=1e-4)
+    assert report.pricing_source == "openrouter-live"
+
+    # Also verify reasoning + vision warning triggers
+    warn_report = build_preflight_report(
+        stage="ingest",
+        backend="openrouter",
+        model="openai/o3-mini-thinking",
+        item_label="pages",
+        item_count=100,
+        estimated_input_tokens=10000,
+        estimated_output_tokens=5000,
+        image_count=100,
+        max_cost_usd=0.50,
+        http_client=client,
+        cache_path=cache_path,
+    )
+    assert len(warn_report.warnings) >= 2
+    assert warn_report.max_cost_usd == 0.50
+    assert any("capped at `--max-cost` $0.5000" in w for w in warn_report.warnings)
+    assert all("Use `--max-cost`" not in w for w in warn_report.warnings)
+
+    text_only_report = build_preflight_report(
+        stage="ingest",
+        backend="openrouter",
+        model="nvidia/text-only-test",
+        item_label="pages",
+        item_count=5,
+        estimated_input_tokens=5000,
+        estimated_output_tokens=2000,
+        image_count=5,
+        max_cost_usd=0.50,
+        http_client=client,
+        cache_path=cache_path,
+    )
+    assert any("no image support" in w for w in text_only_report.warnings)
+
+    # Verify --max-cost halts before second batch while preserving first batch checkpoint
+    store = ProjectStore(tmp_path)
+    store.save_segments(
+        [
+            Segment(id="ch001-p0000", chapter_index=1, seq=0, source="First " * 100),
+            Segment(id="ch001-p0001", chapter_index=1, seq=1, source="Second " * 100),
+        ]
+    )
+    cfg = ProjectConfig(source_lang="en", target_lang="fr")
+    cfg.translate.context_budget_chars = 650
+
+    translator = OpenAICompatTranslator(
+        backend_name="openrouter",
+        base_url=OPENROUTER_BASE_URL,
+        model="anthropic/claude-test",
+        api_key="test-key",
+        http_client=client,
+    )
+
+    with pytest.raises(BudgetExceededError):
+        run_translation(store, cfg, translator, max_cost_usd=0.04)
+
+    saved = store.load_segments()
+    assert saved[0].target == "OK"
+    assert saved[1].target is None
+
+
+def test_glossary_incremental_save_on_disconnect_and_interrupt(tmp_path: Path) -> None:
+    calls = 0
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal calls
+        if request.url.path == "/v1/models":
+            return httpx.Response(200, json={"data": [{"id": "qwen-local"}]})
+        if request.url.path == "/v1/chat/completions":
+            calls += 1
+            body = json.loads(request.content.decode("utf-8"))
+            assert body["max_tokens"] == 1024
+            if calls == 1:
+                return httpx.Response(
+                    200,
+                    json={
+                        "choices": [
+                            {
+                                "message": {
+                                    "content": '[{"source_term": "Иван", "target_term": "Ivan", "category": "person", "notes": ""}]'
+                                }
+                            }
+                        ]
+                    },
+                )
+            raise httpx.ReadTimeout("timed out on chunk 2")
+        return httpx.Response(404)
+
+    client = httpx.Client(transport=httpx.MockTransport(handler))
+    store = ProjectStore(tmp_path)
+    segs = [
+        Segment(id="ch1-0", chapter_index=1, seq=0, source="Иван пошёл домой. " * 20),
+        Segment(id="ch1-1", chapter_index=1, seq=1, source="Москва далеко. " * 20),
+    ]
+    cfg = ProjectConfig(source_lang="ru", target_lang="en")
+    translator = OpenAICompatTranslator(
+        backend_name="llama-server",
+        base_url="http://localhost:8080/v1",
+        model="",
+        timeout_seconds=30.0,
+        http_client=client,
+    )
+
+    progress_events: list[tuple[int, int, int]] = []
+    result = run_glossary_extraction(
+        segs,
+        cfg,
+        translator,
+        store=store,
+        max_chars=5000,
+        chunk_chars=350,
+        on_chunk=lambda done, total, terms: progress_events.append((done, total, terms)),
+    )
+    # Chunk 1 saved before chunk 2 timed out, and ReadTimeout did NOT retry 4x.
+    assert calls == 2
+    assert result.chunks_completed == 1
+    assert result.error is not None
+    assert len(result.entries) == 1
+    assert progress_events == [(1, 2, 1)]
+    assert len(store.load_glossary()) == 1
+
+
+def test_disconnect_warns_and_retries_cleanly(monkeypatch) -> None:
+    monkeypatch.setattr("time.sleep", lambda _s: None)
+    attempts = 0
+    warnings: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal attempts
+        if request.url.path == "/v1/chat/completions":
+            attempts += 1
+            if attempts == 1:
+                raise httpx.RemoteProtocolError("server disconnected without sending a response")
+            return httpx.Response(
+                200,
+                json={"choices": [{"message": {"content": "ok"}, "finish_reason": "stop"}]},
+            )
+        return httpx.Response(404)
+
+    client = httpx.Client(transport=httpx.MockTransport(handler))
+    translator = OpenAICompatTranslator(
+        backend_name="llama-server",
+        base_url="http://localhost:8080/v1",
+        model="qwen-local",
+        http_client=client,
+        on_warning=warnings.append,
+    )
+    out = translator.complete_raw("sys", "usr", max_tokens=256)
+    assert out == "ok"
+    assert attempts == 2
+    assert len(warnings) == 1
+    assert "RemoteProtocolError" in warnings[0]
+
+
+def test_glossary_miner_skips_toc_and_finds_late_chapter_entities() -> None:
+    segs = [
+        Segment(
+            id="ch000-p0000",
+            chapter_index=0,
+            chapter_title="Frontmatter",
+            seq=0,
+            source="Copyright © 1866 Publisher Inc. ISBN 123-456-789. All rights reserved.",
+        ),
+        Segment(
+            id="ch000-p0001",
+            chapter_index=0,
+            chapter_title="Table of Contents",
+            seq=1,
+            source="Chapter 1 ..... 5\nChapter 2 ..... 20\nChapter 3 ..... 40\nChapter 4 ..... 60",
+        ),
+        Segment(
+            id="ch000-p0002",
+            chapter_index=0,
+            chapter_title="Dramatis Personae",
+            seq=2,
+            source="Porfiry Petrovich — investigating magistrate.",
+        ),
+    ]
+    # Simulate 20 chapters where late chapters introduce Svidrigailov & Raskolnikov (inflected).
+    for ch in range(1, 21):
+        text = (
+            "Once upon a time in Санкт-Петербург, молодой Раскольников spoke loudly. "
+            "Вечером Раскольникова встретил Свидригайлов у моста."
+            if ch >= 10
+            else "Early scene in Санкт-Петербург with Соня Мармеладова walking quietly."
+        )
+        segs.append(
+            Segment(
+                id=f"ch{ch:03d}-p0000",
+                chapter_index=ch,
+                chapter_title=f"Chapter {ch}",
+                seq=0,
+                source=text,
+            )
+        )
+
+    candidates = mine_candidate_terms(segs, max_candidates=20)
+    terms = [c.term for c in candidates]
+    assert not any("Publisher" in t or "Copyright" in t for t in terms)
+    assert "Как" not in terms and "Что" not in terms
+    assert any("Санкт-Петербург" in t for t in terms)
+    assert any(t.startswith("Раскольников") for t in terms)
+    assert any("Свидригайлов" in t for t in terms)
+
+    chunks, resolved = build_glossary_chunks(segs, strategy="auto", max_chars=4000, chunk_chars=1200)
+    assert resolved == "candidates"
+    combined = "\n".join(chunks)
+    assert "Porfiry Petrovich" in combined
+    assert "Chapter 1 ..... 5" not in combined
+    assert "ISBN" not in combined
+
+
+def test_glossary_stratified_fallback_for_non_capitalized_text() -> None:
+    segs = [
+        Segment(
+            id=f"ch{ch:03d}-p0000",
+            chapter_index=ch,
+            chapter_title=f"第{ch}章",
+            seq=0,
+            source="这是一个没有任何大写字母的长段落。" * 40,
+        )
+        for ch in range(1, 15)
+    ]
+    chunks, resolved = build_glossary_chunks(segs, strategy="auto", max_chars=2000, chunk_chars=500)
+    assert resolved == "stratified"
+    assert len(chunks) >= 2
+
+
+def test_partial_batch_interrupt_saves_and_resumes(tmp_path: Path) -> None:
+    calls = 0
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal calls
+        if request.url.path == "/v1/chat/completions":
+            calls += 1
+            if calls == 1:
+                # Batch returns ch1-0 only, omitting ch1-1 to trigger single-segment retry.
+                return httpx.Response(
+                    200,
+                    json={
+                        "choices": [
+                            {
+                                "message": {
+                                    "content": '<segments><seg id="ch1-0">Translated 0</seg></segments>'
+                                }
+                            }
+                        ],
+                        "usage": {"prompt_tokens": 20, "completion_tokens": 10},
+                    },
+                )
+            if calls == 2:
+                # User hits Ctrl+C while retrying ch1-1 individually.
+                raise KeyboardInterrupt
+            return httpx.Response(
+                200,
+                json={
+                    "choices": [
+                        {
+                            "message": {
+                                "content": '<segments><seg id="ch1-1">Translated 1</seg></segments>'
+                            }
+                        }
+                    ],
+                    "usage": {"prompt_tokens": 15, "completion_tokens": 8},
+                },
+            )
+        return httpx.Response(404)
+
+    client = httpx.Client(transport=httpx.MockTransport(handler))
+    store = ProjectStore(tmp_path)
+    store.save_segments(
+        [
+            Segment(id="ch1-0", chapter_index=1, seq=0, source="First line"),
+            Segment(id="ch1-1", chapter_index=1, seq=1, source="Second line"),
+            Segment(id="ch2-0", chapter_index=2, seq=0, source="Chapter two"),
+        ]
+    )
+    cfg = ProjectConfig(source_lang="en", target_lang="es")
+    translator = OpenAICompatTranslator(
+        backend_name="llama-server",
+        base_url="http://localhost:8080/v1",
+        model="qwen-local",
+        http_client=client,
+    )
+
+    with pytest.raises(KeyboardInterrupt):
+        run_translation(store, cfg, translator, chapter_filter=parse_chapter_selection("1"))
+
+    mid = store.load_segments()
+    assert mid[0].target == "Translated 0"
+    assert mid[1].target is None
+    assert mid[2].target is None
+
+    # Resume chapter 1: only ch1-1 is pending, ch2-0 stays untouched.
+    updated, _ = run_translation(store, cfg, translator, chapter_filter=parse_chapter_selection("1"))
+    assert updated[0].target == "Translated 0"
+    assert updated[1].target == "Translated 1"
+    assert updated[2].target is None
+    assert parse_chapter_selection("1,3-4") == {1, 3, 4}
+
+
+def test_glossary_max_cost_and_named_run_isolation(tmp_path: Path) -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        if str(request.url) == "https://openrouter.ai/api/v1/models":
+            return httpx.Response(200, json={"data": []})
+        if request.url.path == "/api/v1/chat/completions":
+            return httpx.Response(
+                200,
+                json={
+                    "choices": [
+                        {
+                            "message": {
+                                "content": '[{"source_term": "Павел", "target_term": "Paul", "category": "person", "notes": ""}]'
+                            }
+                        }
+                    ],
+                    "usage": {"prompt_tokens": 50, "completion_tokens": 20, "cost": 0.03},
+                },
+            )
+        return httpx.Response(404)
+
+    client = httpx.Client(transport=httpx.MockTransport(handler))
+    base_store = ProjectStore(tmp_path)
+    segs = [
+        Segment(id="ch1-0", chapter_index=1, seq=0, source="Павел писал письмо. " * 20),
+        Segment(id="ch1-1", chapter_index=1, seq=1, source="Коринфяне отвечали. " * 20),
+    ]
+    base_store.save_segments(segs)
+
+    run_store = ProjectStore(tmp_path, run_name="or-gloss")
+    cfg = ProjectConfig(source_lang="ru", target_lang="en")
+    translator = OpenAICompatTranslator(
+        backend_name="openrouter",
+        base_url=OPENROUTER_BASE_URL,
+        model="google/gemini-2.5-flash",
+        api_key="test-key",
+        http_client=client,
+    )
+
+    res = run_glossary_extraction(
+        run_store.load_segments(),
+        cfg,
+        translator,
+        store=run_store,
+        max_chars=5000,
+        chunk_chars=350,
+        max_cost_usd=0.02,
+    )
+    assert res.budget_exceeded is True
+    assert res.chunks_completed == 1
+    assert res.cost_usd == pytest.approx(0.03)
+    assert len(res.entries) == 1
+    assert base_store.load_glossary() == []
+    assert len(run_store.load_glossary()) == 1
+    assert run_store.load_run_state().total_cost_usd == pytest.approx(0.03)
+
+
+def test_openrouter_mandatory_reasoning_fallback(tmp_path: Path) -> None:
+    seen_reasoning: list[dict | None] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/api/v1/models":
+            return httpx.Response(200, json={"data": []})
+        if request.url.path == "/api/v1/chat/completions":
+            body = json.loads(request.content.decode("utf-8"))
+            seen_reasoning.append(body.get("reasoning"))
+            if body.get("reasoning") == {"effort": "none", "exclude": True}:
+                return httpx.Response(
+                    400,
+                    json={"error": {"message": "Reasoning is mandatory for this endpoint and cannot be disabled.", "code": 400}},
+                )
+            if body.get("reasoning") == {"effort": "minimal", "exclude": True} and len(seen_reasoning) == 2:
+                # Also verify second-stage fallback from minimal -> omit when minimal is rejected.
+                return httpx.Response(
+                    400,
+                    json={"error": {"message": "Unsupported reasoning effort: minimal", "code": 400}},
+                )
+            user_text = body["messages"][1]["content"]
+            seg_id = "ch001-p0000" if "ch001-p0000" in user_text else "ch001-p0001"
+            return httpx.Response(
+                200,
+                json={
+                    "choices": [{"message": {"content": f'<segments><seg id="{seg_id}">OK</seg></segments>'}}],
+                    "usage": {"prompt_tokens": 20, "completion_tokens": 10, "cost": 0.001},
+                },
+            )
+        return httpx.Response(404)
+
+    warnings: list[str] = []
+    client = httpx.Client(transport=httpx.MockTransport(handler))
+    translator = OpenAICompatTranslator(
+        backend_name="openrouter",
+        base_url=OPENROUTER_BASE_URL,
+        model="google/gemini-3.5-flash-lite",
+        api_key="test-key",
+        reasoning_budget=0,
+        http_client=client,
+        on_warning=warnings.append,
+    )
+
+    out1 = translator.translate_batch(
+        [Segment(id="ch001-p0000", chapter_index=1, seq=0, source="Hello")],
+        source_lang="hy",
+        target_lang="en",
+        glossary=[],
+    )
+    out2 = translator.translate_batch(
+        [Segment(id="ch001-p0001", chapter_index=1, seq=1, source="World")],
+        source_lang="hy",
+        target_lang="en",
+        glossary=[],
+    )
+
+    assert out1.translations == {"ch001-p0000": "OK"}
+    assert out2.translations == {"ch001-p0001": "OK"}
+    # Batch 1: none (400) -> minimal (400) -> omitted (200); Batch 2 remembers omitted directly.
+    assert seen_reasoning == [
+        {"effort": "none", "exclude": True},
+        {"effort": "minimal", "exclude": True},
+        None,
+        None,
+    ]
+    assert len(warnings) == 1
+    assert "requires reasoning" in warnings[0]
+
+    # Verify full language names are spelled out in both translate and glossary prompts (preventing mt->Spanish confusion).
+    msgs = build_llm_messages(
+        [Segment(id="s1", chapter_index=1, seq=0, source="Health.")],
+        source_lang="en",
+        target_lang="mt",
+        glossary=[],
+        system_prompt="",
+        framing="xml",
+    )
+    assert "English (en) to Maltese (mt)" in msgs[1]["content"]

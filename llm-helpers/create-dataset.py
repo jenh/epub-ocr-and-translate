@@ -1,87 +1,63 @@
 #!/usr/bin/env python3
+"""Standalone wrapper to export `.eoat/segments.jsonl` to tuning/eval datasets.
+
+Prefer `eoat export` directly; this script fixes the v1 `create-dataset.py` bugs
+and preserves a helper entrypoint under `llm-helpers/`.
+"""
+
+from __future__ import annotations
 
 import argparse
-from langdetect import detect, LangDetectException
-import csv
-import json
+from pathlib import Path
 
-# Export language pairs from EOAT dual-language markdown
-# files to JSON or csv, with the first language specified as
-# input and the second language string as the output, with
-# an optional prompt preamble.
+from eoat.config import load_config
+from eoat.export import export_dataset
+from eoat.store import ProjectStore
 
-def convert_to_markdown(text):
-    escape_chars = {
-        '*': '\\*', '_': '\\_', '~': '\\~', '>': '\\>', '<': '\\<',
-        '#': '\\#', '+': '\\+', '-': '\\-', '=': '\\=', '[': '\\[',
-        ']': '\\]', '{': '\\{', '}': '\\}', '(': '\\(', ')': '\\)',
-        '!': '\\!',
-    }
-    return ''.join(escape_chars.get(char, char) for char in text)
 
-def write_csv(data, output_file):
-    with open(output_file, 'w', encoding='utf-8', newline='') as outfile:
-        csv_writer = csv.writer(outfile, quotechar='"', quoting=csv.QUOTE_MINIMAL)
-        csv_writer.writerow(['input_text', 'output_text'])
-        for row in data:
-            csv_writer.writerow([row['input_text'], row['output_text']])
-
-def write_json(data, output_file):
-    with open(output_file, 'w', encoding='utf-8') as outfile:
-        json.dump(data, outfile, ensure_ascii=False, indent=4)
-
-def main():
-    parser = argparse.ArgumentParser(description='Converts language pairs to CSV or JSON for model tuning.')
-    parser.add_argument('input_file', help='Source file that contains language pairs from EOAT')
-    parser.add_argument('lang1', help='ISO 639 language code for the prompt')
-    parser.add_argument('lang2', help='ISO 639 language code for the response')
-    parser.add_argument('-o', '--output', default='json', choices=['csv', 'json'], help='Output file format. Defaults to JSON')
-    parser.add_argument('-p', '--preamble', default="", help='Optional preamble to prepend to each prompt')
-
+def main() -> None:
+    parser = argparse.ArgumentParser(
+        description="Export EOAT aligned segments to JSONL, golden prompts, CSV, or XML/TMX."
+    )
+    parser.add_argument("output_file", type=Path, help="Destination output file.")
+    parser.add_argument(
+        "-f",
+        "--format",
+        default="golden-jsonl",
+        choices=["jsonl", "chat-jsonl", "golden-jsonl", "json", "csv", "xml", "tmx"],
+        help="Output format (default: golden-jsonl).",
+    )
+    parser.add_argument(
+        "-p",
+        "--preamble",
+        default="",
+        help="Optional instruction preamble prepended to each prompt.",
+    )
+    parser.add_argument("--min-chars", type=int, default=1, help="Minimum source characters.")
+    parser.add_argument("--verified-only", action="store_true", help="Only verified segments.")
     args = parser.parse_args()
 
-    output_file = f"{args.input_file.rsplit('.', 1)[0]}_tuning_data.{args.output}"
-    data = []
+    config = load_config()
+    segments = ProjectStore().load_segments()
+    if not segments:
+        raise SystemExit("No segments found in `.eoat/segments.jsonl`. Run `eoat ingest` first.")
 
-    try:
-        with open(args.input_file, 'r', encoding='utf-8') as myfile:
-            pending = {}
-            for line in myfile:
-                if line.isspace() or not line.strip():
-                    continue
+    template = (
+        f"{args.preamble.strip()}\n\n{{source}}"
+        if args.preamble.strip()
+        else "Translate the following {source_lang} text into {target_lang}:\n\n{source}"
+    )
+    dest, count = export_dataset(
+        segments,
+        config,
+        args.output_file,
+        fmt=args.format,  # type: ignore[arg-type]
+        min_chars=args.min_chars,
+        verified_only=args.verified_only,
+        prompt_template=template,
+    )
+    print(f"Exported {count} records ({args.format}) to {dest}")
 
-                try:
-                    detected_lang = detect(line.strip())
-                except LangDetectException:
-                    continue  # Skip this line if language detection fails
-
-                markdown_line = convert_to_markdown(line.strip())
-
-                # Prepend the prompt to input_text if provided
-                if detected_lang == args.lang1:
-                    text_with_prompt = f"{args.prompt} {markdown_line}" if args.prompt else markdown_line
-                    pending['input_text'] = text_with_prompt
-                elif detected_lang == args.lang2:
-                    pending['output_text'] = markdown_line
-
-                if 'input_text' in pending and 'output_text' in pending:
-                    # Ensuring correct order in JSON output based on argument order
-                    ordered_row = {'input_text': pending['input_text'], 'output_text': pending['output_text']}
-                    data.append(ordered_row)
-                    pending.clear()
-
-        if args.output == 'csv':
-            write_csv(data, output_file)
-        else:
-            write_json(data, output_file)
-
-        print(f"Successfully created tuning data file: {output_file}")
-
-    except FileNotFoundError:
-        print(f"Error: Input file '{args.input_file}' not found.")
-    except Exception as e:
-        print(f"An unexpected error occurred: {e}")
 
 if __name__ == "__main__":
     main()
-

@@ -16,8 +16,8 @@ These two letters (*3 Corinthians*) began in the late 2nd century CE not as stan
 ## Step 0: Use the Bundled Sample PDFs (or Split from Archive.org)
 
 Pruned 13-page extracts and sample build outputs (including `--mode source` re-typeset archival editions, target editions, and bilingual study editions) are already bundled in [`examples/byron-corinthians/`](examples/byron-corinthians/):
-- Armenian source (`hy`): [`examples/byron-corinthians/corinthians_hy.pdf`](examples/byron-corinthians/corinthians_hy.pdf) (377 KB)
-- Byron's English (`en`): [`examples/byron-corinthians/corinthians_byron_en.pdf`](examples/byron-corinthians/corinthians_byron_en.pdf) (415 KB)
+- Armenian source (`hy`): [`examples/byron-corinthians/corinthians_hy.pdf`](examples/byron-corinthians/corinthians_hy.pdf) (348 KB)
+- Byron's English (`en`): [`examples/byron-corinthians/corinthians_byron_en.pdf`](examples/byron-corinthians/corinthians_byron_en.pdf) (349 KB)
 - Part 1 outputs (`hy → en`): [`examples/byron-corinthians/out/hy-en/`](examples/byron-corinthians/out/hy-en/) (`book_en.*`, `book_bilingual.*`, `book_source.*`)
 - Part 2 outputs (`en → mt`): [`examples/byron-corinthians/out/en-mt/`](examples/byron-corinthians/out/en-mt/) (`book_mt.*`, `book_bilingual.*`, `book_source.*`)
 

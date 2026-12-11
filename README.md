@@ -149,6 +149,21 @@ eoat translate --backend openrouter --model "google/gemma-4-31b-it:free"
 
 Models whose endpoints require reasoning (such as `google/gemini-3.5-flash-lite`) automatically fall back cleanly from `--reasoning-budget 0` with a one-time warning instead of failing with HTTP 400.
 
+#### Using Any OpenAI-Compatible Cloud Endpoint (`--backend openai-compatible`)
+
+You can also target any OpenAI-compatible cloud provider or gateway for `ingest`, `glossary`, `translate`, and `models` (and override OpenRouter's default URL via `EOAT_OPENROUTER_BASE_URL`):
+
+```bash
+# Discover models & live pricing (if exposed by `<base_url>/models`)
+eoat models --base-url https://api.example.com/v1 --search flash
+
+# Translate or run VLM OCR with a custom base URL and API key env var (defaults to OPENAI_API_KEY)
+eoat translate --backend openai-compatible --base-url https://api.example.com/v1 \
+  --api-key-env MY_PROVIDER_API_KEY --model "vendor/model-name" --max-cost 2.00
+eoat ingest scanned_book.pdf --backend openai-compatible --base-url https://api.example.com/v1 \
+  --api-key-env MY_PROVIDER_API_KEY --vision-model "vendor/vision-model" --max-cost 0.50
+```
+
 For direct Gemini PDF understanding (native multimodal PDF transcription) or Gemini translation, install the optional `[gemini]` extra first (`pip install -e ".[gemini]"`):
 
 ```bash
@@ -214,13 +229,13 @@ You can inspect or filter those `source` / `target` (`source_lang` → `target_l
 | Command | Purpose |
 |---|---|
 | `eoat init` | Create starter `eoat.toml` project config (with optional `--install-ocr` check/download/smoke-test) |
-| `eoat ingest <file>` | Extract/OCR PDF, EPUB, MD, or TXT with script/garble detection, contrast cleanup, VLM OCR (`--backend openrouter\|gemini`), `--max-cost`, and page checkpoints |
+| `eoat ingest <file>` | Extract/OCR PDF, EPUB, MD, or TXT with script/garble detection, contrast cleanup, VLM OCR (`--backend openrouter\|openai-compatible\|gemini`), `--max-cost`, and page checkpoints |
 | `eoat glossary` | Mine & extract character/term glossary (`--strategy`, `--run`, `--max-cost`, `--dry-run`, saves every chunk) |
 | `eoat translate` | Translate pending segments (`--run`, `--chapters`, `--max-batches`, `--timeout`, `--dry-run`, `--max-cost`, `Ctrl+C` resume) |
 | `eoat build` | Compile Typst PDF and/or EPUB3 (`--run`, `--mode target\|source\|bilingual` where `source` typesets recovered OCR text cleanly, `--format`, `--layout`, `--markdown-dir`) |
 | `eoat export <file>` | Export `--run` or default segments to `jsonl`, `chat-jsonl`, `golden-jsonl`, `json`, `csv`, `xml`, or `tmx` |
 | `eoat status` | Show chapter/segment completion (`--chapters`), named A/B runs comparison, glossary count, and spend |
-| `eoat models` | Browse OpenRouter models & live pricing (`--vision`, `--free`, `--search`, `--limit`, `--refresh`) |
+| `eoat models` | Browse OpenRouter or custom OpenAI-compatible (`--base-url`) models & live pricing (`--vision`, `--free`, `--search`, `--limit`, `--refresh`) |
 
 ## Docker (Slim Image, No TeX Live)
 

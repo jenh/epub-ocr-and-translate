@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 import sys
 from pathlib import Path
 
@@ -26,7 +27,8 @@ from eoat.cost import (
     PreflightReport,
     build_preflight_report,
     is_local_backend,
-    list_openrouter_models,
+    list_models,
+    resolve_openrouter_base_url,
 )
 from eoat.export import ExportFormat, export_dataset
 from eoat.ingest.ocr import (
@@ -257,7 +259,7 @@ def ingest(
         None,
         "--backend",
         "-b",
-        help="Ingest backend: auto | pymupdf | tesseract | openrouter | gemini",
+        help="Ingest backend: auto | pymupdf | tesseract | openrouter | openai-compatible | gemini",
     ),
     ocr_lang: str | None = typer.Option(
         None,
@@ -271,7 +273,15 @@ def ingest(
         help="Scan contrast/grayscale preprocessing before Tesseract: auto | on | off",
     ),
     vision_model: str | None = typer.Option(
-        None, "--vision-model", help="Vision/multimodal model for OpenRouter or Gemini OCR."
+        None,
+        "--vision-model",
+        help="Vision/multimodal model for OpenRouter, OpenAI-compatible, or Gemini OCR.",
+    ),
+    base_url: str | None = typer.Option(
+        None, "--base-url", help="Base URL for `openai-compatible` (or custom OpenRouter) VLM OCR."
+    ),
+    api_key_env: str | None = typer.Option(
+        None, "--api-key-env", help="Env var holding the API key for VLM OCR (e.g. OPENAI_API_KEY)."
     ),
     max_cost: float | None = typer.Option(
         None, "--max-cost", help="Hard cost limit in USD for paid OCR; keeps page checkpoints if exceeded."
@@ -294,15 +304,24 @@ def ingest(
         inspection = inspect_pdf_pages(input_file, expected_lang=config.source_lang)
         pages_for_ocr = (
             inspection.total_pages
-            if effective_backend in {"tesseract", "openrouter", "gemini"}
+            if effective_backend in {"tesseract", "openrouter", "openai-compatible", "gemini"}
             else inspection.ocr_pages
         )
-        est_in = pages_for_ocr * 1500 if effective_backend in {"openrouter", "gemini"} else 0
-        est_out = pages_for_ocr * 500 if effective_backend in {"openrouter", "gemini"} else 0
+        is_paid_vlm = effective_backend in {"openrouter", "openai-compatible", "gemini"}
+        est_in = pages_for_ocr * 1500 if is_paid_vlm else 0
+        est_out = pages_for_ocr * 500 if is_paid_vlm else 0
         detail = (
             f"pages ({inspection.empty_pages} scanned, {inspection.garbled_pages} garbled "
             f"of {inspection.total_pages}; ocr_lang={resolved_lang})"
         )
+        preflight_base_url: str | None = None
+        preflight_api_key = ""
+        if effective_backend == "openrouter":
+            preflight_base_url = resolve_openrouter_base_url(base_url or config.ingest.base_url or None)
+        elif effective_backend == "openai-compatible":
+            preflight_base_url = (base_url or config.ingest.base_url or "").strip().rstrip("/") or None
+            env_name = api_key_env or config.ingest.api_key_env or "OPENAI_API_KEY"
+            preflight_api_key = os.environ.get(env_name, "")
         report = build_preflight_report(
             stage="ingest",
             backend=effective_backend,
@@ -313,6 +332,8 @@ def ingest(
             estimated_output_tokens=est_out,
             image_count=pages_for_ocr,
             max_cost_usd=effective_max_cost,
+            base_url=preflight_base_url,
+            api_key=preflight_api_key,
         )
         if not _confirm_if_paid(
             report,
@@ -366,6 +387,8 @@ def ingest(
                 ocr_lang_override=ocr_lang,
                 preprocess_override=preprocess,
                 vision_model_override=vision_model,
+                base_url_override=base_url,
+                api_key_env_override=api_key_env,
                 max_cost_usd=effective_max_cost,
                 force=force,
                 on_page=_on_page,
@@ -417,6 +440,9 @@ def glossary(
     backend: str | None = typer.Option(None, "--backend", "-b", help="LLM backend."),
     model: str | None = typer.Option(None, "--model", "-m", help="Model ID."),
     base_url: str | None = typer.Option(None, "--base-url", help="OpenAI-compatible base URL."),
+    api_key_env: str | None = typer.Option(
+        None, "--api-key-env", help="Env var holding the API key (e.g. OPENAI_API_KEY)."
+    ),
     strategy: GlossaryStrategy = typer.Option(
         "auto",
         "--strategy",
@@ -465,6 +491,19 @@ def glossary(
     effective_backend = backend or config.translate.backend
     effective_model = model if model is not None else config.translate.model
     effective_max_cost = max_cost if max_cost is not None else config.translate.max_cost_usd
+    g_base_url: str | None = None
+    g_api_key = ""
+    if effective_backend == "openrouter":
+        configured_url = (
+            config.translate.base_url
+            if config.translate.base_url and config.translate.base_url.rstrip("/") != "http://localhost:8080/v1"
+            else None
+        )
+        g_base_url = resolve_openrouter_base_url(base_url or configured_url)
+    elif effective_backend == "openai-compatible":
+        g_base_url = (base_url or config.translate.base_url or "").strip().rstrip("/") or None
+        env_name = api_key_env or config.translate.api_key_env or "OPENAI_API_KEY"
+        g_api_key = os.environ.get(env_name, "")
     report = build_preflight_report(
         stage=f"glossary ({resolved_strategy})",
         backend=effective_backend,
@@ -475,6 +514,8 @@ def glossary(
         estimated_output_tokens=len(chunks) * 350,
         reasoning_budget=config.translate.reasoning_budget,
         max_cost_usd=effective_max_cost,
+        base_url=g_base_url,
+        api_key=g_api_key,
     )
     if not _confirm_if_paid(
         report,
@@ -492,6 +533,7 @@ def glossary(
         backend_override=backend,
         model_override=model,
         base_url_override=base_url,
+        api_key_env_override=api_key_env,
         timeout_override=timeout,
         on_warning=_warn,
     )
@@ -572,10 +614,13 @@ def translate(
         None,
         "--backend",
         "-b",
-        help="Backend: llama-server | openrouter | gemini | ctranslate2 | cloud-translate | aws-translate | deepl",
+        help="Backend: llama-server | openrouter | openai-compatible | gemini | ctranslate2 | cloud-translate | aws-translate | deepl",
     ),
     model: str | None = typer.Option(None, "--model", "-m", help="Model ID or CTranslate2 path."),
     base_url: str | None = typer.Option(None, "--base-url", help="Override OpenAI-compat URL."),
+    api_key_env: str | None = typer.Option(
+        None, "--api-key-env", help="Env var holding the API key (e.g. OPENAI_API_KEY)."
+    ),
     framing: str | None = typer.Option(None, "--framing", help="Prompt framing: xml | json"),
     reasoning_budget: int | None = typer.Option(
         None, "--reasoning-budget", help="Thinking token budget (0 disables thinking)."
@@ -652,6 +697,8 @@ def translate(
         force=force,
         chapter_filter=chapter_filter,
         max_cost_usd=effective_max_cost,
+        base_url_override=base_url,
+        api_key_env_override=api_key_env,
     )
     if not pending:
         console.print("[green]All matching segments are already translated.[/green] Use `--force` to re-run.")
@@ -681,6 +728,7 @@ def translate(
         backend_override=backend,
         model_override=model,
         base_url_override=base_url,
+        api_key_env_override=api_key_env,
         timeout_override=timeout,
         on_warning=_warn,
     )
@@ -958,15 +1006,26 @@ def status(
 
 @app.command()
 def models(
-    search: str = typer.Option("", "--search", "-q", help="Filter OpenRouter model IDs/names."),
+    search: str = typer.Option("", "--search", "-q", help="Filter model IDs/names."),
     free: bool = typer.Option(False, "--free", help="Show only `$0` `:free` models."),
     vision: bool = typer.Option(False, "--vision", help="Show only image-capable (VLM OCR) models."),
+    base_url: str | None = typer.Option(
+        None,
+        "--base-url",
+        help="Optional OpenAI-compatible API base URL (defaults to OpenRouter / EOAT_OPENROUTER_BASE_URL).",
+    ),
+    api_key_env: str | None = typer.Option(
+        None, "--api-key-env", help="Optional env var name if the `/models` endpoint requires Bearer auth."
+    ),
     limit: int = typer.Option(30, "--limit", "-n", help="Max rows to display."),
     refresh: bool = typer.Option(False, "--refresh", help="Bypass 24h cache and fetch fresh list."),
 ) -> None:
-    """List OpenRouter models with live token pricing and vision-input support."""
+    """List OpenRouter or custom OpenAI-compatible models with live token pricing and vision support."""
+    api_key = os.environ.get(api_key_env, "") if api_key_env else ""
     try:
-        items = list_openrouter_models(
+        items = list_models(
+            base_url=base_url,
+            api_key=api_key,
             search=search,
             free_only=free,
             vision_only=vision,
@@ -975,20 +1034,25 @@ def models(
     except RuntimeError as exc:
         _fail_cleanly(exc)
 
+    label = f"Models ({base_url})" if base_url else "OpenRouter Models"
     if not items:
-        console.print("[yellow]No matching OpenRouter models found.[/yellow]")
+        console.print(f"[yellow]No matching {label.lower()} found.[/yellow]")
         raise typer.Exit(0)
 
     shown = items[: max(1, limit)]
-    table = Table(title=f"OpenRouter Models ({len(shown)} of {len(items)} matching)")
+    table = Table(title=f"{label} ({len(shown)} of {len(items)} matching)")
     table.add_column("Model ID", style="cyan", no_wrap=True)
     table.add_column("Input", style="dim")
     table.add_column("Context", justify="right")
     table.add_column("In $/1M", justify="right")
     table.add_column("Out $/1M", justify="right")
     for m in shown:
-        in_str = "[green]FREE[/green]" if m.is_free else f"${m.prompt_per_million:.3f}"
-        out_str = "[green]FREE[/green]" if m.is_free else f"${m.completion_per_million:.3f}"
+        if m.is_free:
+            in_str = "[green]FREE[/green]"
+            out_str = "[green]FREE[/green]"
+        else:
+            in_str = f"${m.prompt_per_million:.3f}" if m.prompt_per_million is not None else "-"
+            out_str = f"${m.completion_per_million:.3f}" if m.completion_per_million is not None else "-"
         ctx_str = f"{m.context_length:,}" if m.context_length else "-"
         mods = ", ".join(m.input_modalities) if m.input_modalities else "text"
         table.add_row(m.id, mods, ctx_str, in_str, out_str)

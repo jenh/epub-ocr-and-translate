@@ -1,4 +1,4 @@
-"""OpenAI-compatible translator for local `llama-server` and OpenRouter."""
+"""OpenAI-compatible translator for local `llama-server`, OpenRouter, and custom endpoints."""
 
 from __future__ import annotations
 
@@ -8,7 +8,13 @@ from collections.abc import Callable
 
 import httpx
 
-from eoat.cost import ModelPricing, extract_openrouter_usage, fetch_openrouter_pricing
+from eoat.cost import (
+    OPENROUTER_DEFAULT_BASE_URL,
+    ModelPricing,
+    extract_openrouter_usage,
+    fetch_models_pricing,
+    fetch_openrouter_pricing,
+)
 from eoat.store import GlossaryEntry, Segment
 from eoat.translate.base import (
     BatchTranslationResult,
@@ -17,11 +23,11 @@ from eoat.translate.base import (
     parse_llm_response,
 )
 
-OPENROUTER_BASE_URL = "https://openrouter.ai/api/v1"
+OPENROUTER_BASE_URL = OPENROUTER_DEFAULT_BASE_URL
 
 
 class OpenAICompatTranslator:
-    """Unified adapter for `llama-server` / Ollama / vLLM and OpenRouter."""
+    """Unified adapter for `llama-server` / Ollama / vLLM, OpenRouter, and OpenAI-compatible APIs."""
 
     def __init__(
         self,
@@ -54,7 +60,19 @@ class OpenAICompatTranslator:
         self._warned_mandatory_reasoning = False
         self._cached_pricing: ModelPricing | None = None
         if backend_name == "openrouter" and self.model_name:
-            self._cached_pricing = fetch_openrouter_pricing(self.model_name, client=self.client)
+            self._cached_pricing = fetch_openrouter_pricing(
+                self.model_name,
+                base_url=self.base_url,
+                client=self.client,
+            )
+        elif backend_name == "openai-compatible" and self.model_name and self.base_url:
+            self._cached_pricing = fetch_models_pricing(
+                self.model_name,
+                base_url=self.base_url,
+                api_key=self.api_key,
+                source="openai-compatible-live",
+                client=self.client,
+            )
 
     def close(self) -> None:
         if self._owns_client:
@@ -77,6 +95,10 @@ class OpenAICompatTranslator:
         if self.backend_name == "openrouter":
             raise RuntimeError(
                 "Please specify `--model` when using OpenRouter (e.g., `google/gemini-3.8-flash` or `:free` model)."
+            )
+        if self.backend_name == "openai-compatible":
+            raise RuntimeError(
+                "Please specify `--model` (or `translate.model` in `eoat.toml`) when using `openai-compatible`."
             )
         try:
             resp = self.client.get(f"{self.base_url}/models", headers=self._headers())
@@ -113,8 +135,8 @@ class OpenAICompatTranslator:
                     payload["reasoning"] = {"effort": "none", "exclude": True}
                 else:
                     payload["reasoning"] = {"max_tokens": self.reasoning_budget}
-        elif self.reasoning_budget == 0:
-            # Helpful hint for llama-server / OpenAI-compatible servers that accept chat template kwargs.
+        elif self.backend_name == "llama-server" and self.reasoning_budget == 0:
+            # Helpful hint for llama-server / local OpenAI-compatible servers that accept chat template kwargs.
             payload["chat_template_kwargs"] = {"enable_thinking": False}
 
         backoff = 1.5
@@ -199,7 +221,7 @@ class OpenAICompatTranslator:
         raise RuntimeError(f"{self.backend_name} request failed after {max_attempts} attempts.")
 
     def _extract_cost(self, raw_response: dict, prompt_tokens: int, completion_tokens: int) -> float | None:
-        if self.backend_name != "openrouter":
+        if self.backend_name not in {"openrouter", "openai-compatible"}:
             return 0.0
         _in, _out, cost = extract_openrouter_usage(raw_response, self._cached_pricing)
         return cost

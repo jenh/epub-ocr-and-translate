@@ -21,7 +21,13 @@ import pymupdf
 from ebooklib import ITEM_DOCUMENT, epub
 
 from eoat.config import ProjectConfig
-from eoat.cost import ModelPricing, extract_openrouter_usage, fetch_openrouter_pricing
+from eoat.cost import (
+    ModelPricing,
+    extract_openrouter_usage,
+    fetch_models_pricing,
+    fetch_openrouter_pricing,
+    resolve_openrouter_base_url,
+)
 from eoat.ingest.cleanup import clean_ocr_text
 from eoat.ingest.segmenter import PageText, segment_pages
 from eoat.ingest.tessdata import tessdata_dir_for_run
@@ -361,10 +367,12 @@ def _ocr_png_with_openrouter_with_usage(
     *,
     model: str,
     api_key: str,
+    base_url: str | None = None,
+    backend_name: str = "openrouter",
     pricing: ModelPricing | None = None,
     client: httpx.Client | None = None,
 ) -> tuple[str, int, int, float | None]:
-    """Run OpenRouter vision OCR on one page PNG and return `(text, in_tok, out_tok, cost_usd)`."""
+    """Run vision OCR on one page PNG via OpenRouter or an OpenAI-compatible endpoint."""
     b64 = base64.b64encode(png_bytes).decode("ascii")
     payload = {
         "model": model,
@@ -389,15 +397,23 @@ def _ocr_png_with_openrouter_with_usage(
             }
         ],
     }
+    resolved_base = (
+        resolve_openrouter_base_url(base_url)
+        if backend_name == "openrouter"
+        else (base_url or "").strip().rstrip("/")
+    )
+    if not resolved_base:
+        raise RuntimeError(f"A non-empty base_url is required for `{backend_name}` vision OCR.")
     headers = {
         "Authorization": f"Bearer {api_key}",
         "Content-Type": "application/json",
-        "HTTP-Referer": os.environ.get(
+    }
+    if backend_name == "openrouter":
+        headers["HTTP-Referer"] = os.environ.get(
             "EOAT_OPENROUTER_REFERER",
             "https://github.com/jenh/epub-ocr-and-translate",
-        ),
-        "X-Title": "EOAT v2",
-    }
+        )
+        headers["X-Title"] = "EOAT v2"
     owns_client = client is None
     http = client or httpx.Client(timeout=120.0)
     try:
@@ -406,7 +422,7 @@ def _ocr_png_with_openrouter_with_usage(
         for attempt in range(1, max_attempts + 1):
             try:
                 resp = http.post(
-                    "https://openrouter.ai/api/v1/chat/completions",
+                    f"{resolved_base}/chat/completions",
                     json=payload,
                     headers=headers,
                 )
@@ -417,7 +433,7 @@ def _ocr_png_with_openrouter_with_usage(
                     continue
                 if resp.status_code >= 400:
                     detail = resp.text.strip()[:300]
-                    raise RuntimeError(f"openrouter HTTP {resp.status_code} error: {detail}")
+                    raise RuntimeError(f"{backend_name} HTTP {resp.status_code} error: {detail}")
                 data = resp.json()
                 text = data["choices"][0]["message"]["content"] or ""
                 in_tok, out_tok, cost = extract_openrouter_usage(
@@ -432,7 +448,7 @@ def _ocr_png_with_openrouter_with_usage(
                     backoff *= 2
                     continue
                 raise
-        raise RuntimeError("openrouter vision request failed after max retries.")
+        raise RuntimeError(f"{backend_name} vision request failed after max retries.")
     finally:
         if owns_client:
             http.close()
@@ -717,6 +733,8 @@ def ingest_document_resumable(
     ocr_lang_override: str | None = None,
     preprocess_override: str | None = None,
     vision_model_override: str | None = None,
+    base_url_override: str | None = None,
+    api_key_env_override: str | None = None,
     max_cost_usd: float | None = None,
     force: bool = False,
     http_client: httpx.Client | None = None,
@@ -777,16 +795,50 @@ def ingest_document_resumable(
                 _record_usage(in_tok, out_tok, call_cost)
                 pages = [PageText(page=None, text=clean_ocr_text(md_text, unwrap_paragraphs=False))]
         else:
-            api_key = os.environ.get("OPENROUTER_API_KEY", "")
-            if backend == "openrouter" and not api_key:
-                raise RuntimeError("OPENROUTER_API_KEY environment variable is required for OpenRouter OCR.")
-            if backend == "openrouter" and not vision_model:
-                raise RuntimeError("Specify `--vision-model` (or `ingest.vision_model`) for OpenRouter OCR.")
-            pricing = (
-                fetch_openrouter_pricing(vision_model, client=http_client)
-                if backend == "openrouter" and vision_model
-                else None
-            )
+            is_vlm_api = backend in {"openrouter", "openai-compatible"}
+            resolved_base_url: str | None = None
+            api_key = ""
+            pricing: ModelPricing | None = None
+            if is_vlm_api:
+                if backend == "openrouter":
+                    resolved_base_url = resolve_openrouter_base_url(
+                        base_url_override or config.ingest.base_url or None
+                    )
+                    env_name = api_key_env_override or config.ingest.api_key_env or "OPENROUTER_API_KEY"
+                else:
+                    resolved_base_url = (
+                        base_url_override or config.ingest.base_url or ""
+                    ).strip().rstrip("/")
+                    if not resolved_base_url:
+                        raise RuntimeError(
+                            "Specify `--base-url` (or `ingest.base_url` in `eoat.toml`) "
+                            "for `openai-compatible` OCR."
+                        )
+                    env_name = api_key_env_override or config.ingest.api_key_env or "OPENAI_API_KEY"
+                api_key = os.environ.get(env_name, "")
+                if not api_key:
+                    raise RuntimeError(
+                        f"{env_name} environment variable is required for `{backend}` OCR "
+                        "(or set `--api-key-env` / `ingest.api_key_env`)."
+                    )
+                if not vision_model:
+                    raise RuntimeError(
+                        f"Specify `--vision-model` (or `ingest.vision_model`) for `{backend}` OCR."
+                    )
+                if backend == "openrouter":
+                    pricing = fetch_openrouter_pricing(
+                        vision_model,
+                        base_url=resolved_base_url,
+                        client=http_client,
+                    )
+                else:
+                    pricing = fetch_models_pricing(
+                        vision_model,
+                        base_url=resolved_base_url,
+                        api_key=api_key,
+                        source="openai-compatible-live",
+                        client=http_client,
+                    )
 
             checkpoint_path = (store.eoat_dir / "ingest_pages.jsonl") if store is not None else None
             if force and checkpoint_path is not None and checkpoint_path.exists():
@@ -834,7 +886,7 @@ def ingest_document_resumable(
                             cleaned = clean_ocr_text(native_text, unwrap_paragraphs=True)
                         else:
                             if (
-                                backend == "openrouter"
+                                is_vlm_api
                                 and max_cost_usd is not None
                                 and run_cost >= max_cost_usd
                             ):
@@ -842,10 +894,8 @@ def ingest_document_resumable(
                                 break
 
                             ocr_pages += 1
-                            mode_label = "vlm" if backend == "openrouter" else "ocr"
-                            use_gray_pre = (
-                                backend != "openrouter" and preprocess in {"auto", "on"}
-                            )
+                            mode_label = "vlm" if is_vlm_api else "ocr"
+                            use_gray_pre = (not is_vlm_api) and preprocess in {"auto", "on"}
                             pix = (
                                 page.get_pixmap(
                                     dpi=config.ingest.dpi,
@@ -867,12 +917,14 @@ def ingest_document_resumable(
                             finally:
                                 del pix
 
-                            if backend == "openrouter":
+                            if is_vlm_api:
                                 raw_page, in_tok, out_tok, page_cost = (
                                     _ocr_png_with_openrouter_with_usage(
                                         png_bytes,
                                         model=vision_model,
                                         api_key=api_key,
+                                        base_url=resolved_base_url,
+                                        backend_name=backend,
                                         pricing=pricing,
                                         client=http_client,
                                     )
@@ -958,6 +1010,8 @@ def ingest_document(
     ocr_lang_override: str | None = None,
     preprocess_override: str | None = None,
     vision_model_override: str | None = None,
+    base_url_override: str | None = None,
+    api_key_env_override: str | None = None,
     http_client: httpx.Client | None = None,
 ) -> list[Segment]:
     """Ingest a PDF, EPUB, Markdown, or plain text file into structured `Segment`s."""
@@ -968,6 +1022,8 @@ def ingest_document(
         ocr_lang_override=ocr_lang_override,
         preprocess_override=preprocess_override,
         vision_model_override=vision_model_override,
+        base_url_override=base_url_override,
+        api_key_env_override=api_key_env_override,
         http_client=http_client,
     )
     if result.error:

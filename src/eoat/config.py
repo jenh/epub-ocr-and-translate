@@ -107,12 +107,16 @@ class BookMetadata(BaseModel):
 class IngestConfig(BaseModel):
     """Configuration for PDF/text ingestion and OCR."""
 
-    backend: Literal["auto", "pymupdf", "tesseract", "openrouter", "gemini"] = "auto"
+    backend: Literal["auto", "pymupdf", "tesseract", "openrouter", "openai-compatible", "gemini"] = (
+        "auto"
+    )
     ocr_lang: str = "auto"
     dpi: int = 300
     preprocess: Literal["auto", "on", "off"] = "auto"
     skip_source_toc: bool = True
     vision_model: str = ""
+    base_url: str = ""
+    api_key_env: str = ""
     max_cost_usd: float | None = Field(default=None, ge=0.0)
     chapter_pattern: str = (
         r"(?i)^(?:#{1,3}\s+.+|(?:chapter|глава|часть|книга|раздел|part|book)\s+(?:[0-9ivxlcdm]+|перв|втор|трет|четверт|пят|шест|седьм|восьм|девят|десят|one|two|three|four|five|six|seven|eight|nine|ten).*)"
@@ -125,6 +129,7 @@ class TranslateConfig(BaseModel):
     backend: Literal[
         "llama-server",
         "openrouter",
+        "openai-compatible",
         "gemini",
         "ctranslate2",
         "cloud-translate",
@@ -225,7 +230,7 @@ toc_title = "{cfg.metadata.toc_title}"
 paper_size = "{cfg.metadata.paper_size}"
 
 [ingest]
-backend = "{cfg.ingest.backend}"          # auto | pymupdf | tesseract | openrouter | gemini
+backend = "{cfg.ingest.backend}"          # auto | pymupdf | tesseract | openrouter | openai-compatible | gemini
 ocr_lang = "{cfg.ingest.ocr_lang}"        # auto (from source_lang) or Tesseract code e.g. eng, rus
 dpi = {cfg.ingest.dpi}
 preprocess = "{cfg.ingest.preprocess}"    # auto | on | off (grayscale + contrast boost for scans)
@@ -233,7 +238,7 @@ skip_source_toc = {str(cfg.ingest.skip_source_toc).lower()}
 chapter_pattern = '''{cfg.ingest.chapter_pattern}'''
 
 [translate]
-backend = "{cfg.translate.backend}"       # llama-server | openrouter | gemini | ctranslate2
+backend = "{cfg.translate.backend}"       # llama-server | openrouter | openai-compatible | gemini | ctranslate2
 model = "{cfg.translate.model}"           # Leave blank for active llama-server model
 base_url = "{cfg.translate.base_url}"
 framing = "{cfg.translate.framing}"       # xml (recommended for small local models) | json

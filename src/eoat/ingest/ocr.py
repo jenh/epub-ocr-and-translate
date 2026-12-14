@@ -27,6 +27,7 @@ from eoat.cost import (
     fetch_models_pricing,
     fetch_openrouter_pricing,
     resolve_openrouter_base_url,
+    validate_base_url,
 )
 from eoat.ingest.cleanup import clean_ocr_text
 from eoat.ingest.segmenter import PageText, segment_pages
@@ -400,7 +401,7 @@ def _ocr_png_with_openrouter_with_usage(
     resolved_base = (
         resolve_openrouter_base_url(base_url)
         if backend_name == "openrouter"
-        else (base_url or "").strip().rstrip("/")
+        else (validate_base_url(base_url) if (base_url or "").strip() else "")
     )
     if not resolved_base:
         raise RuntimeError(f"A non-empty base_url is required for `{backend_name}` vision OCR.")
@@ -806,14 +807,13 @@ def ingest_document_resumable(
                     )
                     env_name = api_key_env_override or config.ingest.api_key_env or "OPENROUTER_API_KEY"
                 else:
-                    resolved_base_url = (
-                        base_url_override or config.ingest.base_url or ""
-                    ).strip().rstrip("/")
-                    if not resolved_base_url:
+                    raw_base_url = (base_url_override or config.ingest.base_url or "").strip()
+                    if not raw_base_url:
                         raise RuntimeError(
                             "Specify `--base-url` (or `ingest.base_url` in `eoat.toml`) "
                             "for `openai-compatible` OCR."
                         )
+                    resolved_base_url = validate_base_url(raw_base_url)
                     env_name = api_key_env_override or config.ingest.api_key_env or "OPENAI_API_KEY"
                 api_key = os.environ.get(env_name, "")
                 if not api_key:

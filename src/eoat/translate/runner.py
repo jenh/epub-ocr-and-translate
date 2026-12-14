@@ -17,6 +17,7 @@ from eoat.cost import (
     build_preflight_report,
     estimate_tokens,
     resolve_openrouter_base_url,
+    validate_base_url,
 )
 from eoat.store import GlossaryEntry, ProjectStore, Segment
 from eoat.translate.base import (
@@ -40,14 +41,24 @@ def _resolve_translate_base_url(
     config_base_url: str,
     base_url_override: str | None = None,
 ) -> str:
+    cleaned_config = (config_base_url or "").strip().rstrip("/")
     if backend == "openrouter":
         configured = (
-            config_base_url
-            if config_base_url and config_base_url.rstrip("/") != _DEFAULT_LOCAL_BASE_URL
+            cleaned_config
+            if cleaned_config and cleaned_config != _DEFAULT_LOCAL_BASE_URL
             else None
         )
         return resolve_openrouter_base_url(base_url_override or configured)
-    return (base_url_override or config_base_url or "").strip().rstrip("/")
+    if backend == "openai-compatible":
+        configured = (
+            cleaned_config
+            if cleaned_config and cleaned_config != _DEFAULT_LOCAL_BASE_URL
+            else ""
+        )
+        raw = (base_url_override or configured or "").strip()
+        return validate_base_url(raw) if raw else ""
+    raw = (base_url_override or cleaned_config or "").strip()
+    return validate_base_url(raw) if raw else ""
 
 
 def create_translator(
@@ -71,7 +82,7 @@ def create_translator(
     if backend == "llama-server":
         return OpenAICompatTranslator(
             backend_name="llama-server",
-            base_url=base_url_override or tcfg.base_url,
+            base_url=_resolve_translate_base_url(backend, tcfg.base_url, base_url_override),
             model=model,
             api_key=os.environ.get(api_key_env, "") if api_key_env else "",
             framing=tcfg.framing,

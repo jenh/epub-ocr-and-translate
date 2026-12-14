@@ -4,10 +4,12 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import os
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
+from urllib.parse import urlsplit
 
 import httpx
 
@@ -22,16 +24,33 @@ _PER_MILLION_UNITS = {
     "usd_per_1m_tokens",
 }
 
+_PER_TOKEN_UNITS = {
+    "per_token",
+    "usd_per_token",
+}
+
+
+def validate_base_url(base_url: str) -> str:
+    """Normalize and validate that an API base URL uses `http://` or `https://`."""
+    cleaned = base_url.strip().rstrip("/")
+    parsed = urlsplit(cleaned)
+    if parsed.scheme.lower() not in {"http", "https"} or not parsed.netloc:
+        raise ValueError(
+            f"Invalid base URL '{base_url}': expected an `http://` or `https://` URL "
+            "(for example, `https://api.example.com/v1`)."
+        )
+    return cleaned
+
 
 def resolve_openrouter_base_url(base_url: str | None = None) -> str:
     """Resolve the OpenRouter API base URL, honoring `EOAT_OPENROUTER_BASE_URL`."""
     raw = (base_url or os.environ.get("EOAT_OPENROUTER_BASE_URL") or OPENROUTER_DEFAULT_BASE_URL).strip()
-    return raw.rstrip("/")
+    return validate_base_url(raw)
 
 
 def models_url_for_base_url(base_url: str) -> str:
     """Build a `/models` catalog URL from an OpenAI-compatible API `base_url`."""
-    cleaned = base_url.strip().rstrip("/")
+    cleaned = validate_base_url(base_url)
     if cleaned.endswith("/models"):
         return cleaned
     return f"{cleaned}/models"
@@ -214,46 +233,67 @@ def _extract_input_modalities(entry: dict) -> tuple[str, ...]:
     return ()
 
 
+def _parse_nonneg_float(raw: object) -> float | None:
+    """Parse a non-negative finite float, rejecting NaN, Inf, booleans, and negatives."""
+    if raw is None or raw == "":
+        return 0.0
+    if isinstance(raw, bool):
+        return None
+    try:
+        value = float(raw)  # type: ignore[arg-type]
+    except (TypeError, ValueError):
+        return None
+    if not math.isfinite(value) or value < 0.0:
+        return None
+    return value
+
+
 def _parse_model_pricing(entry: dict, *, source: str = "openrouter-live") -> ModelPricing | None:
     pricing = entry.get("pricing")
     modalities = _extract_input_modalities(entry)
     if not isinstance(pricing, dict) or not pricing:
         return None
 
-    try:
-        # Schema A: OpenRouter per-token strings/numbers (`prompt`, `completion`, optional `image`).
-        if "prompt" in pricing or "completion" in pricing:
-            if pricing.get("prompt") is None and pricing.get("completion") is None:
-                return None
-            prompt_pt = float(pricing.get("prompt") or 0.0)
-            completion_pt = float(pricing.get("completion") or 0.0)
-            image_pu = float(pricing.get("image") or 0.0)
-            return ModelPricing(
-                prompt_per_token=max(0.0, prompt_pt),
-                completion_per_token=max(0.0, completion_pt),
-                image_per_unit=max(0.0, image_pu),
-                source=source,
-                input_modalities=modalities,
-            )
+    # Schema A: OpenRouter per-token strings/numbers (`prompt`, `completion`, optional `image`).
+    if "prompt" in pricing or "completion" in pricing:
+        if pricing.get("prompt") is None and pricing.get("completion") is None:
+            return None
+        prompt_pt = _parse_nonneg_float(pricing.get("prompt"))
+        completion_pt = _parse_nonneg_float(pricing.get("completion"))
+        image_pu = _parse_nonneg_float(pricing.get("image"))
+        if prompt_pt is None or completion_pt is None or image_pu is None:
+            return None
+        return ModelPricing(
+            prompt_per_token=prompt_pt,
+            completion_per_token=completion_pt,
+            image_per_unit=image_pu,
+            source=source,
+            input_modalities=modalities,
+        )
 
-        # Schema B: Structured gateway pricing (`input`, `output`, `unit="per_1m_tokens"` or per-token).
-        if "input" in pricing or "output" in pricing:
-            if pricing.get("input") is None and pricing.get("output") is None:
-                return None
-            unit = str(pricing.get("unit") or "").strip().lower()
-            divisor = 1_000_000.0 if unit in _PER_MILLION_UNITS else 1.0
-            prompt_pt = float(pricing.get("input") or 0.0) / divisor
-            completion_pt = float(pricing.get("output") or 0.0) / divisor
-            image_pu = float(pricing.get("image") or 0.0)
-            return ModelPricing(
-                prompt_per_token=max(0.0, prompt_pt),
-                completion_per_token=max(0.0, completion_pt),
-                image_per_unit=max(0.0, image_pu),
-                source=source,
-                input_modalities=modalities,
-            )
-    except (TypeError, ValueError):
-        return None
+    # Schema B: Structured gateway pricing (`input`, `output`, with explicit `unit`).
+    if "input" in pricing or "output" in pricing:
+        if pricing.get("input") is None and pricing.get("output") is None:
+            return None
+        unit = str(pricing.get("unit") or "").strip().lower()
+        if unit in _PER_MILLION_UNITS:
+            divisor = 1_000_000.0
+        elif unit in _PER_TOKEN_UNITS:
+            divisor = 1.0
+        else:
+            return None
+        prompt_raw = _parse_nonneg_float(pricing.get("input"))
+        completion_raw = _parse_nonneg_float(pricing.get("output"))
+        image_pu = _parse_nonneg_float(pricing.get("image"))
+        if prompt_raw is None or completion_raw is None or image_pu is None:
+            return None
+        return ModelPricing(
+            prompt_per_token=prompt_raw / divisor,
+            completion_per_token=completion_raw / divisor,
+            image_per_unit=image_pu,
+            source=source,
+            input_modalities=modalities,
+        )
     return None
 
 
@@ -269,7 +309,7 @@ def list_models(
     cache_path: Path | None = None,
 ) -> list[OpenRouterModelInfo]:
     """Query models from an OpenAI-compatible `/models` endpoint (defaults to OpenRouter)."""
-    resolved_base = resolve_openrouter_base_url() if base_url is None else base_url.strip().rstrip("/")
+    resolved_base = resolve_openrouter_base_url() if base_url is None else validate_base_url(base_url)
     models_url = models_url_for_base_url(resolved_base)
     source = "openrouter-live" if base_url is None else "openai-compatible-live"
     models_data = _load_models_catalog(

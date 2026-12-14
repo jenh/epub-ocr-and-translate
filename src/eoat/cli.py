@@ -29,6 +29,7 @@ from eoat.cost import (
     is_local_backend,
     list_models,
     resolve_openrouter_base_url,
+    validate_base_url,
 )
 from eoat.export import ExportFormat, export_dataset
 from eoat.ingest.ocr import (
@@ -48,6 +49,7 @@ from eoat.store import ProjectStore
 from eoat.translate.base import chunk_segments
 from eoat.translate.glossary_miner import GlossaryStrategy, build_glossary_chunks
 from eoat.translate.runner import (
+    _resolve_translate_base_url,
     create_translator,
     parse_chapter_selection,
     preflight_translation,
@@ -316,12 +318,18 @@ def ingest(
         )
         preflight_base_url: str | None = None
         preflight_api_key = ""
-        if effective_backend == "openrouter":
-            preflight_base_url = resolve_openrouter_base_url(base_url or config.ingest.base_url or None)
-        elif effective_backend == "openai-compatible":
-            preflight_base_url = (base_url or config.ingest.base_url or "").strip().rstrip("/") or None
-            env_name = api_key_env or config.ingest.api_key_env or "OPENAI_API_KEY"
-            preflight_api_key = os.environ.get(env_name, "")
+        try:
+            if effective_backend == "openrouter":
+                preflight_base_url = resolve_openrouter_base_url(
+                    base_url or config.ingest.base_url or None
+                )
+            elif effective_backend == "openai-compatible":
+                raw_ingest_url = (base_url or config.ingest.base_url or "").strip()
+                preflight_base_url = validate_base_url(raw_ingest_url) if raw_ingest_url else None
+                env_name = api_key_env or config.ingest.api_key_env or "OPENAI_API_KEY"
+                preflight_api_key = os.environ.get(env_name, "")
+        except (RuntimeError, ValueError) as exc:
+            _fail_cleanly(exc)
         report = build_preflight_report(
             stage="ingest",
             backend=effective_backend,
@@ -493,17 +501,17 @@ def glossary(
     effective_max_cost = max_cost if max_cost is not None else config.translate.max_cost_usd
     g_base_url: str | None = None
     g_api_key = ""
-    if effective_backend == "openrouter":
-        configured_url = (
-            config.translate.base_url
-            if config.translate.base_url and config.translate.base_url.rstrip("/") != "http://localhost:8080/v1"
-            else None
-        )
-        g_base_url = resolve_openrouter_base_url(base_url or configured_url)
-    elif effective_backend == "openai-compatible":
-        g_base_url = (base_url or config.translate.base_url or "").strip().rstrip("/") or None
-        env_name = api_key_env or config.translate.api_key_env or "OPENAI_API_KEY"
-        g_api_key = os.environ.get(env_name, "")
+    if effective_backend in {"openrouter", "openai-compatible"}:
+        try:
+            g_base_url = (
+                _resolve_translate_base_url(effective_backend, config.translate.base_url, base_url)
+                or None
+            )
+        except (RuntimeError, ValueError) as exc:
+            _fail_cleanly(exc)
+        if effective_backend == "openai-compatible":
+            env_name = api_key_env or config.translate.api_key_env or "OPENAI_API_KEY"
+            g_api_key = os.environ.get(env_name, "")
     report = build_preflight_report(
         stage=f"glossary ({resolved_strategy})",
         backend=effective_backend,
@@ -689,17 +697,20 @@ def translate(
         console.print("[dim]Tip: Omit `--chapters` to translate everything, or run `eoat status --chapters`.[/dim]")
         raise typer.Exit(1)
 
-    pending, report = preflight_translation(
-        segments,
-        config,
-        backend=effective_backend,
-        model=effective_model,
-        force=force,
-        chapter_filter=chapter_filter,
-        max_cost_usd=effective_max_cost,
-        base_url_override=base_url,
-        api_key_env_override=api_key_env,
-    )
+    try:
+        pending, report = preflight_translation(
+            segments,
+            config,
+            backend=effective_backend,
+            model=effective_model,
+            force=force,
+            chapter_filter=chapter_filter,
+            max_cost_usd=effective_max_cost,
+            base_url_override=base_url,
+            api_key_env_override=api_key_env,
+        )
+    except (RuntimeError, ValueError) as exc:
+        _fail_cleanly(exc)
     if not pending:
         console.print("[green]All matching segments are already translated.[/green] Use `--force` to re-run.")
         raise typer.Exit()
@@ -1031,7 +1042,7 @@ def models(
             vision_only=vision,
             refresh=refresh,
         )
-    except RuntimeError as exc:
+    except (RuntimeError, ValueError) as exc:
         _fail_cleanly(exc)
 
     label = f"Models ({base_url})" if base_url else "OpenRouter Models"

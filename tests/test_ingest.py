@@ -488,3 +488,87 @@ def test_markdown_pagenum_unwrapping_multiline_headings_and_noisy_ocr_count(
     )
     assert res.ocr_pages == 1
     assert res.noisy_ocr_pages == 1
+
+
+def test_openai_compatible_ingest_pricing_headers_and_resume(tmp_path: Path, monkeypatch) -> None:
+    pdf_path = tmp_path / "two_pages.pdf"
+    doc = pymupdf.open()
+    for pno in range(1, 3):
+        page = doc.new_page()
+        page.insert_text((72, 72), f"Scan {pno}")
+    doc.save(pdf_path)
+    doc.close()
+
+    custom_base = "https://vlm.example.com/v1"
+    monkeypatch.setenv("MY_VLM_KEY", "sk-vlm-custom")
+    monkeypatch.setenv("EOAT_CACHE_DIR", str(tmp_path / "cache"))
+
+    vlm_calls = 0
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal vlm_calls
+        if str(request.url) == f"{custom_base}/models":
+            assert request.headers.get("authorization") == "Bearer sk-vlm-custom"
+            return httpx.Response(
+                200,
+                json={
+                    "data": [
+                        {
+                            "id": "vendor/ocr-vision",
+                            "features": {"vision": True},
+                            "pricing": {"input": 10.0, "output": 20.0, "unit": "per_1m_tokens"},
+                        }
+                    ]
+                },
+            )
+        if str(request.url) == f"{custom_base}/chat/completions":
+            lower_hdrs = {k.lower() for k in request.headers}
+            assert "http-referer" not in lower_hdrs
+            assert "x-title" not in lower_hdrs
+            vlm_calls += 1
+            return httpx.Response(
+                200,
+                json={
+                    "choices": [{"message": {"content": f"Page {vlm_calls} OCR text."}}],
+                    # 2000 * $10/1M + 500 * $20/1M = $0.03 per page
+                    "usage": {"prompt_tokens": 2000, "completion_tokens": 500},
+                },
+            )
+        return httpx.Response(404)
+
+    client = httpx.Client(transport=httpx.MockTransport(handler))
+    store = ProjectStore(tmp_path)
+    cfg = ProjectConfig(source_lang="en", target_lang="es")
+
+    first = ingest_document_resumable(
+        pdf_path,
+        cfg,
+        store=store,
+        backend_override="openai-compatible",
+        vision_model_override="vendor/ocr-vision",
+        base_url_override=custom_base,
+        api_key_env_override="MY_VLM_KEY",
+        max_cost_usd=0.025,
+        http_client=client,
+    )
+    assert first.budget_exceeded is True
+    assert first.pages_completed == 1
+    assert first.cost_usd == pytest.approx(0.03)
+    assert vlm_calls == 1
+
+    resumed = ingest_document_resumable(
+        pdf_path,
+        cfg,
+        store=store,
+        backend_override="openai-compatible",
+        vision_model_override="vendor/ocr-vision",
+        base_url_override=custom_base,
+        api_key_env_override="MY_VLM_KEY",
+        max_cost_usd=0.10,
+        http_client=client,
+    )
+    assert resumed.budget_exceeded is False
+    assert resumed.pages_completed == 2
+    assert resumed.cost_usd == pytest.approx(0.03)
+    assert vlm_calls == 2
+    assert store.load_run_state().total_cost_usd == pytest.approx(0.06)

@@ -14,7 +14,7 @@ Help the user run `eoat` safely, cheaply, and reproducibly without polluting the
 ## 1. Safe Project Setup
 
 1. Keep every book project in a **separate directory outside the git repo** (for example `mkdir -p ~/books/<book-slug> && cd ~/books/<book-slug>`).
-2. Store API keys in a local `.env` file (`chmod 600 .env`) rather than exporting secrets into shell history.
+2. Have the user store API keys in a local `.env` file (`chmod 600 .env`) rather than exporting secrets into shell history. **Never read, `cat`, or print `.env` contents or API keys in chat.**
 3. Run initialization with explicit ISO language codes and book metadata:
    `eoat init -s <src_iso> -t <tgt_iso> --title "<Title>" --author "<Author>" --install-ocr`
    (Use `--no-install-ocr` if using only VLM OCR or digital EPUB/MD/TXT.)

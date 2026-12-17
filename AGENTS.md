@@ -29,7 +29,7 @@ EOAT v2 is a staged, resumable Python 3.11+ package (`src/eoat/`) designed for t
 - [`src/eoat/export/datasets.py`](src/eoat/export/datasets.py): Exporters for `jsonl`, `chat-jsonl`, `golden-jsonl`, `json`, `csv`, `xml`, and `tmx`.
 - [`src/eoat/cli.py`](src/eoat/cli.py): Typer + Rich CLI entrypoint (`eoat`) with automatic `.env` loading, `--base-url`/`--api-key-env`/`--verbose` (`.eoat/eoat.log`), chapter-scoped completion & yellow `paused/incomplete` messages, honest `--dry-run` wording, clean non-traceback backend/key error handling, and `eoat models` discovery (`--base-url`, `--api-key-env`).
 - [`Dockerfile`](Dockerfile) & [`.dockerignore`](.dockerignore): Slim Debian Python 3.12 image with Tesseract and bundled wheel templates (supports `--build-arg EXTRAS="[gemini]"`).
-- [`.agents/skills/eoat-book-workflow/SKILL.md`](.agents/skills/eoat-book-workflow/SKILL.md): Workspace skill guiding users safely through EOAT book setup, provider selection, `--dry-run`, spend caps, and troubleshooting.
+- [`.agents/skills/eoat-book-workflow/SKILL.md`](.agents/skills/eoat-book-workflow/SKILL.md): Workspace skill guiding users safely through EOAT book setup, provider selection, `--dry-run`, spend caps, and troubleshooting (symlinked at `.claude/skills/eoat-book-workflow` for Claude Code; edit the `.agents/` copy).
 
 ## Critical Invariants
 1. **Never lose completed work:** Any long-running loop (`ingest`, `glossary`, `translate`) must checkpoint incrementally and catch `KeyboardInterrupt` / `PartialBatchError` / `--max-cost` without discarding completed items.

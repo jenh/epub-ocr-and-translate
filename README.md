@@ -167,13 +167,13 @@ eoat ingest scanned_book.pdf --backend openai-compatible --base-url https://api.
 
 > **Note on unpriced endpoints & `--max-cost`:** `--max-cost` only meters spend when the endpoint publishes `/models` pricing or returns `usage.cost` on responses. If `eoat models --base-url ...` shows `-` for token prices, bound test runs with `--max-batches` (for `translate`) or small PDFs (for `ingest`). On `eoat translate`, `--timeout` applies **per HTTP request** (not per batch); if a `:free` router drops XML `<seg>` tags, EOAT warns and retries the missing segments individually. Pass `--verbose` to print live request traces (always logged to `.eoat/eoat.log`).
 
-For direct Gemini PDF understanding (native multimodal PDF transcription) or Gemini translation, install the optional `[gemini]` extra first (`pip install -e ".[gemini]"`):
+For direct Gemini PDF understanding (native multimodal PDF transcription) or Gemini translation, install the optional `[gemini]` extra first (`pip install -e ".[gemini]"`). The direct Gemini backend doesn't report per-call cost, so `--max-cost` can't meter it: bound runs with `--chapters` / `--max-batches` (translate) or a small PDF (ingest), and check spend in your Google AI Studio / Cloud billing console.
 
 ```bash
 # Add GEMINI_API_KEY=... inside .env using your editor (keeps secrets out of shell history)
 nano .env
 eoat ingest scanned_book.pdf --backend gemini
-eoat translate --backend gemini --model gemini-4-hydrogen --max-cost 5.00
+eoat translate --backend gemini --model gemini-4-hydrogen --chapters 1 --max-batches 2
 ```
 
 ### When Tesseract Isn't Giving Good Results (VLM / LLM OCR)
@@ -191,7 +191,7 @@ eoat ingest scanned_book.pdf --backend openrouter --vision-model "google/gemini-
 eoat ingest scanned_book.pdf --backend gemini --force
 ```
 
-OpenRouter and OpenAI-compatible VLM OCR checkpoint each completed page in `.eoat/ingest_pages.jsonl`, so if `--max-cost` stops partway through or you hit `Ctrl+C`, re-running `eoat ingest` (without `--force`) resumes from the next page without re-paying for completed pages. `--backend gemini` uploads the whole PDF in one call, so `--max-cost` can't stop it partway: test on a small PDF first.
+OpenRouter and OpenAI-compatible VLM OCR checkpoint each completed page in `.eoat/ingest_pages.jsonl`, so if `--max-cost` stops partway through or you hit `Ctrl+C`, re-running `eoat ingest` (without `--force`) resumes from the next page without re-paying for completed pages. `--backend gemini` uploads the whole PDF in one call and doesn't report cost, so `--max-cost` can't meter it: test on a small PDF first.
 
 ---
 

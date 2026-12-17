@@ -76,16 +76,7 @@
   },
 )
 
-#counter(page).update(1)
-
-#for chapter in data.chapters [
-  #if chapter.index > 0 [
-    #pagebreak(weak: true)
-    #v(0.5in)
-    #heading(level: 1)[#chapter.title]
-    #v(0.35in)
-  ]
-
+#let render_chapter_segments(chapter) = [
   #for seg in chapter.segments [
     #if seg.kind == "heading" and chapter.index == 0 [
       #heading(level: 2)[#seg.text]
@@ -108,8 +99,29 @@
       #parbreak()
     ]
   ]
+]
 
-  #if chapter.index > 0 [
+#let frontmatter_chapters = data.chapters.filter(c => c.index == 0)
+#let body_chapters = data.chapters.filter(c => c.index > 0)
+
+#if frontmatter_chapters.len() > 0 [
+  #set page(numbering: "i")
+  #counter(page).update(1)
+  #for chapter in frontmatter_chapters [
+    #render_chapter_segments(chapter)
+  ]
+]
+
+#if body_chapters.len() > 0 [
+  #pagebreak(weak: true)
+  #set page(numbering: "1")
+  #counter(page).update(1)
+  #for chapter in body_chapters [
+    #pagebreak(weak: true)
+    #v(0.5in)
+    #heading(level: 1)[#chapter.title]
+    #v(0.35in)
+    #render_chapter_segments(chapter)
     #v(1em)
     #align(center, text(size: 11pt, fill: luma(110))[• • •])
   ]

@@ -11,7 +11,14 @@ from dataclasses import dataclass
 import httpx
 
 from eoat.config import ProjectConfig, format_lang_prompt
-from eoat.cost import BudgetExceededError, PreflightReport, build_preflight_report, estimate_tokens
+from eoat.cost import (
+    BudgetExceededError,
+    PreflightReport,
+    build_preflight_report,
+    estimate_tokens,
+    resolve_openrouter_base_url,
+    validate_base_url,
+)
 from eoat.store import GlossaryEntry, ProjectStore, Segment
 from eoat.translate.base import (
     BatchTranslationResult,
@@ -23,9 +30,32 @@ from eoat.translate.cloud_legacy import CommercialMTTranslator
 from eoat.translate.ctranslate2_mt import CTranslate2Translator
 from eoat.translate.gemini import GeminiTranslator
 from eoat.translate.glossary_miner import GlossaryStrategy, build_glossary_chunks
-from eoat.translate.openai_compat import OPENROUTER_BASE_URL, OpenAICompatTranslator
+from eoat.translate.openai_compat import OpenAICompatTranslator
 
 _JSON_ARRAY_RE = re.compile(r"\[.*\]", re.DOTALL)
+_DEFAULT_LOCAL_BASE_URL = "http://localhost:8080/v1"
+
+
+def _resolve_translate_base_url(
+    backend: str,
+    config_base_url: str,
+    base_url_override: str | None = None,
+) -> str:
+    cleaned_config = (config_base_url or "").strip().rstrip("/")
+    if backend == "openrouter":
+        # OpenRouter only overrides via CLI `--base-url` or EOAT_OPENROUTER_BASE_URL,
+        # never `config.translate.base_url` meant for `llama-server` / `openai-compatible`.
+        return resolve_openrouter_base_url(base_url_override or None)
+    if backend == "openai-compatible":
+        configured = (
+            cleaned_config
+            if cleaned_config and cleaned_config != _DEFAULT_LOCAL_BASE_URL
+            else ""
+        )
+        raw = (base_url_override or configured or "").strip()
+        return validate_base_url(raw) if raw else ""
+    raw = (base_url_override or cleaned_config or "").strip()
+    return validate_base_url(raw) if raw else ""
 
 
 def create_translator(
@@ -34,8 +64,10 @@ def create_translator(
     backend_override: str | None = None,
     model_override: str | None = None,
     base_url_override: str | None = None,
+    api_key_env_override: str | None = None,
     timeout_override: float | None = None,
     on_warning: Callable[[str], None] | None = None,
+    on_trace: Callable[[str], None] | None = None,
     http_client: httpx.Client | None = None,
 ) -> Translator:
     """Instantiate the configured translation backend."""
@@ -43,13 +75,14 @@ def create_translator(
     backend = backend_override or tcfg.backend
     model = model_override if model_override is not None else tcfg.model
     timeout = timeout_override if timeout_override is not None else tcfg.timeout_seconds
+    api_key_env = api_key_env_override if api_key_env_override is not None else tcfg.api_key_env
 
     if backend == "llama-server":
         return OpenAICompatTranslator(
             backend_name="llama-server",
-            base_url=base_url_override or tcfg.base_url,
+            base_url=_resolve_translate_base_url(backend, tcfg.base_url, base_url_override),
             model=model,
-            api_key=os.environ.get(tcfg.api_key_env, "") if tcfg.api_key_env else "",
+            api_key=os.environ.get(api_key_env, "") if api_key_env else "",
             framing=tcfg.framing,
             reasoning_budget=tcfg.reasoning_budget,
             temperature=tcfg.temperature,
@@ -57,9 +90,11 @@ def create_translator(
             timeout_seconds=timeout,
             http_client=http_client,
             on_warning=on_warning,
+            on_trace=on_trace,
         )
     if backend == "openrouter":
-        env_name = tcfg.api_key_env or "OPENROUTER_API_KEY"
+        # Never inherit `tcfg.api_key_env` meant for `llama-server` / `openai-compatible` gateways.
+        env_name = api_key_env_override or "OPENROUTER_API_KEY"
         api_key = os.environ.get(env_name, "")
         if not api_key:
             raise RuntimeError(
@@ -67,7 +102,7 @@ def create_translator(
             )
         return OpenAICompatTranslator(
             backend_name="openrouter",
-            base_url=base_url_override or OPENROUTER_BASE_URL,
+            base_url=_resolve_translate_base_url(backend, tcfg.base_url, base_url_override),
             model=model,
             api_key=api_key,
             framing=tcfg.framing,
@@ -77,6 +112,34 @@ def create_translator(
             timeout_seconds=timeout,
             http_client=http_client,
             on_warning=on_warning,
+            on_trace=on_trace,
+        )
+    if backend == "openai-compatible":
+        resolved_base_url = _resolve_translate_base_url(backend, tcfg.base_url, base_url_override)
+        if not resolved_base_url:
+            raise RuntimeError(
+                "Specify `--base-url` (or `translate.base_url` in `eoat.toml`) when using `openai-compatible`."
+            )
+        env_name = api_key_env or "OPENAI_API_KEY"
+        api_key = os.environ.get(env_name, "")
+        if not api_key:
+            raise RuntimeError(
+                f"{env_name} environment variable is required when using `openai-compatible` "
+                "(or set `--api-key-env` / `translate.api_key_env`)."
+            )
+        return OpenAICompatTranslator(
+            backend_name="openai-compatible",
+            base_url=resolved_base_url,
+            model=model,
+            api_key=api_key,
+            framing=tcfg.framing,
+            reasoning_budget=tcfg.reasoning_budget,
+            temperature=tcfg.temperature,
+            system_prompt=tcfg.system_prompt,
+            timeout_seconds=timeout,
+            http_client=http_client,
+            on_warning=on_warning,
+            on_trace=on_trace,
         )
     if backend == "gemini":
         return GeminiTranslator(
@@ -84,6 +147,7 @@ def create_translator(
             framing=tcfg.framing,
             temperature=tcfg.temperature,
             system_prompt=tcfg.system_prompt,
+            timeout_seconds=timeout,
         )
     if backend == "ctranslate2":
         return CTranslate2Translator(model=model)
@@ -132,6 +196,8 @@ def preflight_translation(
     force: bool = False,
     chapter_filter: set[int] | None = None,
     max_cost_usd: float | None = None,
+    base_url_override: str | None = None,
+    api_key_env_override: str | None = None,
     http_client: httpx.Client | None = None,
 ) -> tuple[list[Segment], PreflightReport]:
     """Compute pending segments and preflight token/cost report."""
@@ -141,6 +207,19 @@ def preflight_translation(
     # Account roughly for framing + system/glossary overhead (~15%) and ~1.1x target tokens.
     est_in = int(total_input_tokens * 1.15) if pending else 0
     est_out = int(total_input_tokens * 1.1) if pending else 0
+
+    resolved_base_url: str | None = None
+    api_key = ""
+    if backend in {"openrouter", "openai-compatible"}:
+        resolved_base_url = _resolve_translate_base_url(
+            backend, config.translate.base_url, base_url_override
+        )
+        env_name = (
+            (api_key_env_override or "OPENROUTER_API_KEY")
+            if backend == "openrouter"
+            else (api_key_env_override or config.translate.api_key_env or "OPENAI_API_KEY")
+        )
+        api_key = os.environ.get(env_name, "")
 
     report = build_preflight_report(
         stage="translate",
@@ -152,6 +231,8 @@ def preflight_translation(
         estimated_output_tokens=est_out,
         reasoning_budget=config.translate.reasoning_budget,
         max_cost_usd=max_cost_usd,
+        base_url=resolved_base_url,
+        api_key=api_key,
         http_client=http_client,
     )
     return pending, report
@@ -200,6 +281,7 @@ def run_translation(
     max_batches: int | None = None,
     max_cost_usd: float | None = None,
     on_batch: Callable[[int, int, float], None] | None = None,
+    on_warning: Callable[[str], None] | None = None,
 ) -> tuple[list[Segment], float]:
     """Translate pending segments in batches, checkpointing after every batch."""
     segments = store.load_segments()
@@ -209,6 +291,8 @@ def run_translation(
     glossary = store.load_glossary()
     run_state = store.load_run_state()
     run_cost = 0.0
+    warn_fn = on_warning or getattr(translator, "on_warning", None)
+    warned_unmetered = False
 
     pending = _filter_pending_segments(segments, force=force, chapter_filter=chapter_filter)
     if not pending:
@@ -240,6 +324,17 @@ def run_translation(
                     glossary=glossary,
                 )
             except PartialBatchError as pbe:
+                if (
+                    max_cost_usd is not None
+                    and pbe.partial_result.cost_usd is None
+                    and not warned_unmetered
+                    and warn_fn is not None
+                ):
+                    warned_unmetered = True
+                    warn_fn(
+                        f"{translator.backend_name} did not report token cost or catalog pricing; "
+                        "`--max-cost` cannot meter this run."
+                    )
                 run_cost += _apply_batch_result(
                     batch,
                     pbe.partial_result,
@@ -252,6 +347,18 @@ def run_translation(
                 store.save_run_state(run_state)
                 any_saved = True
                 raise pbe.cause from pbe
+
+            if (
+                max_cost_usd is not None
+                and result.cost_usd is None
+                and not warned_unmetered
+                and warn_fn is not None
+            ):
+                warned_unmetered = True
+                warn_fn(
+                    f"{translator.backend_name} did not report token cost or catalog pricing; "
+                    "`--max-cost` cannot meter this run."
+                )
 
             run_cost += _apply_batch_result(
                 batch,

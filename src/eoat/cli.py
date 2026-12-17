@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import os
 import sys
+from datetime import UTC, datetime
 from pathlib import Path
 
 import typer
@@ -26,7 +28,9 @@ from eoat.cost import (
     PreflightReport,
     build_preflight_report,
     is_local_backend,
-    list_openrouter_models,
+    list_models,
+    resolve_openrouter_base_url,
+    validate_base_url,
 )
 from eoat.export import ExportFormat, export_dataset
 from eoat.ingest.ocr import (
@@ -46,6 +50,7 @@ from eoat.store import ProjectStore
 from eoat.translate.base import chunk_segments
 from eoat.translate.glossary_miner import GlossaryStrategy, build_glossary_chunks
 from eoat.translate.runner import (
+    _resolve_translate_base_url,
     create_translator,
     parse_chapter_selection,
     preflight_translation,
@@ -101,9 +106,15 @@ def _confirm_if_paid(
 ) -> bool:
     _render_preflight(report)
     if dry_run:
-        console.print("[cyan]Dry run complete; no API calls or writes performed.[/cyan]")
+        console.print(
+            "[cyan]Dry run complete; no inference API calls or project writes performed "
+            "(model pricing catalog may be fetched/cached).[/cyan]"
+        )
         return False
-    if yes or is_local_backend(report.backend) or report.estimated_cost_usd == 0.0:
+    known_free = report.pricing_source == "openrouter-free" or (
+        report.estimated_cost_usd == 0.0 and report.backend == "openrouter"
+    )
+    if yes or is_local_backend(report.backend) or known_free:
         return True
     needs_confirm = report.estimated_cost_usd is None or report.estimated_cost_usd >= confirm_above_usd
     if not needs_confirm:
@@ -184,12 +195,30 @@ def _ensure_tesseract_ready(
 def _fail_cleanly(exc: BaseException) -> None:
     msg = str(exc)
     console.print(f"[red]Error:[/red] {msg}")
-    if "API_KEY" in msg:
+    if "API_KEY" in msg or "environment variable" in msg:
         console.print(
-            "[dim]Tip: Put `OPENROUTER_API_KEY=...` (or `GEMINI_API_KEY=...`) in a local `.env` "
-            "file in this folder instead of keeping it in shell history.[/dim]"
+            "[dim]Tip: Put your key (e.g. `OPENROUTER_API_KEY=...`, `OPENAI_API_KEY=...`, or "
+            "`GEMINI_API_KEY=...`) in a local `.env` file in this folder instead of keeping it in shell history.[/dim]"
         )
     raise typer.Exit(1) from exc
+
+
+def _make_trace_logger(store: ProjectStore, *, verbose: bool):
+    log_path = store.eoat_dir / "eoat.log"
+
+    def _trace(message: str) -> None:
+        stamp = datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
+        line = f"[{stamp}] {message}"
+        try:
+            log_path.parent.mkdir(parents=True, exist_ok=True)
+            with log_path.open("a", encoding="utf-8") as fh:
+                fh.write(line + "\n")
+        except OSError:
+            pass
+        if verbose:
+            console.print(f"[dim]{line}[/dim]")
+
+    return _trace
 
 
 def _create_translator_or_exit(*args, **kwargs):
@@ -257,7 +286,7 @@ def ingest(
         None,
         "--backend",
         "-b",
-        help="Ingest backend: auto | pymupdf | tesseract | openrouter | gemini",
+        help="Ingest backend: auto | pymupdf | tesseract | openrouter | openai-compatible | gemini",
     ),
     ocr_lang: str | None = typer.Option(
         None,
@@ -271,7 +300,15 @@ def ingest(
         help="Scan contrast/grayscale preprocessing before Tesseract: auto | on | off",
     ),
     vision_model: str | None = typer.Option(
-        None, "--vision-model", help="Vision/multimodal model for OpenRouter or Gemini OCR."
+        None,
+        "--vision-model",
+        help="Vision/multimodal model for OpenRouter, OpenAI-compatible, or Gemini OCR.",
+    ),
+    base_url: str | None = typer.Option(
+        None, "--base-url", help="Base URL for `openai-compatible` (or custom OpenRouter) VLM OCR."
+    ),
+    api_key_env: str | None = typer.Option(
+        None, "--api-key-env", help="Env var holding the API key for VLM OCR (e.g. OPENAI_API_KEY)."
     ),
     max_cost: float | None = typer.Option(
         None, "--max-cost", help="Hard cost limit in USD for paid OCR; keeps page checkpoints if exceeded."
@@ -294,25 +331,45 @@ def ingest(
         inspection = inspect_pdf_pages(input_file, expected_lang=config.source_lang)
         pages_for_ocr = (
             inspection.total_pages
-            if effective_backend in {"tesseract", "openrouter", "gemini"}
+            if effective_backend in {"tesseract", "openrouter", "openai-compatible", "gemini"}
             else inspection.ocr_pages
         )
-        est_in = pages_for_ocr * 1500 if effective_backend in {"openrouter", "gemini"} else 0
-        est_out = pages_for_ocr * 500 if effective_backend in {"openrouter", "gemini"} else 0
+        is_paid_vlm = effective_backend in {"openrouter", "openai-compatible", "gemini"}
+        est_in = pages_for_ocr * 1500 if is_paid_vlm else 0
+        est_out = pages_for_ocr * 500 if is_paid_vlm else 0
         detail = (
             f"pages ({inspection.empty_pages} scanned, {inspection.garbled_pages} garbled "
             f"of {inspection.total_pages}; ocr_lang={resolved_lang})"
         )
+        preflight_base_url: str | None = None
+        preflight_api_key = ""
+        try:
+            if effective_backend == "openrouter":
+                preflight_base_url = resolve_openrouter_base_url(base_url or None)
+            elif effective_backend == "openai-compatible":
+                raw_ingest_url = (base_url or config.ingest.base_url or "").strip()
+                preflight_base_url = validate_base_url(raw_ingest_url) if raw_ingest_url else None
+                env_name = api_key_env or config.ingest.api_key_env or "OPENAI_API_KEY"
+                preflight_api_key = os.environ.get(env_name, "")
+        except (RuntimeError, ValueError) as exc:
+            _fail_cleanly(exc)
+        display_model = effective_model or (
+            f"(auto: native + tesseract[{resolved_lang}])"
+            if effective_backend in {"auto", "tesseract", "pymupdf"}
+            else "(unspecified)"
+        )
         report = build_preflight_report(
             stage="ingest",
             backend=effective_backend,
-            model=effective_model or f"(auto: native + tesseract[{resolved_lang}])",
+            model=display_model,
             item_label=detail,
             item_count=inspection.total_pages,
             estimated_input_tokens=est_in,
             estimated_output_tokens=est_out,
             image_count=pages_for_ocr,
             max_cost_usd=effective_max_cost,
+            base_url=preflight_base_url,
+            api_key=preflight_api_key,
         )
         if not _confirm_if_paid(
             report,
@@ -357,6 +414,9 @@ def ingest(
                 description=f"Ingesting {input_file.name} ({mode_label})",
             )
 
+        def _ingest_warn(msg: str) -> None:
+            console.print(f"[yellow]Warning:[/yellow] {msg}")
+
         try:
             result = ingest_document_resumable(
                 input_file,
@@ -366,9 +426,12 @@ def ingest(
                 ocr_lang_override=ocr_lang,
                 preprocess_override=preprocess,
                 vision_model_override=vision_model,
+                base_url_override=base_url,
+                api_key_env_override=api_key_env,
                 max_cost_usd=effective_max_cost,
                 force=force,
                 on_page=_on_page,
+                on_warning=_ingest_warn,
             )
         except (RuntimeError, ValueError) as exc:
             progress.stop()
@@ -417,6 +480,9 @@ def glossary(
     backend: str | None = typer.Option(None, "--backend", "-b", help="LLM backend."),
     model: str | None = typer.Option(None, "--model", "-m", help="Model ID."),
     base_url: str | None = typer.Option(None, "--base-url", help="OpenAI-compatible base URL."),
+    api_key_env: str | None = typer.Option(
+        None, "--api-key-env", help="Env var holding the API key (e.g. OPENAI_API_KEY)."
+    ),
     strategy: GlossaryStrategy = typer.Option(
         "auto",
         "--strategy",
@@ -465,6 +531,19 @@ def glossary(
     effective_backend = backend or config.translate.backend
     effective_model = model if model is not None else config.translate.model
     effective_max_cost = max_cost if max_cost is not None else config.translate.max_cost_usd
+    g_base_url: str | None = None
+    g_api_key = ""
+    if effective_backend in {"openrouter", "openai-compatible"}:
+        try:
+            g_base_url = (
+                _resolve_translate_base_url(effective_backend, config.translate.base_url, base_url)
+                or None
+            )
+        except (RuntimeError, ValueError) as exc:
+            _fail_cleanly(exc)
+        if effective_backend == "openai-compatible":
+            env_name = api_key_env or config.translate.api_key_env or "OPENAI_API_KEY"
+            g_api_key = os.environ.get(env_name, "")
     report = build_preflight_report(
         stage=f"glossary ({resolved_strategy})",
         backend=effective_backend,
@@ -475,6 +554,8 @@ def glossary(
         estimated_output_tokens=len(chunks) * 350,
         reasoning_budget=config.translate.reasoning_budget,
         max_cost_usd=effective_max_cost,
+        base_url=g_base_url,
+        api_key=g_api_key,
     )
     if not _confirm_if_paid(
         report,
@@ -492,6 +573,7 @@ def glossary(
         backend_override=backend,
         model_override=model,
         base_url_override=base_url,
+        api_key_env_override=api_key_env,
         timeout_override=timeout,
         on_warning=_warn,
     )
@@ -572,10 +654,13 @@ def translate(
         None,
         "--backend",
         "-b",
-        help="Backend: llama-server | openrouter | gemini | ctranslate2 | cloud-translate | aws-translate | deepl",
+        help="Backend: llama-server | openrouter | openai-compatible | gemini | ctranslate2 | cloud-translate | aws-translate | deepl",
     ),
     model: str | None = typer.Option(None, "--model", "-m", help="Model ID or CTranslate2 path."),
     base_url: str | None = typer.Option(None, "--base-url", help="Override OpenAI-compat URL."),
+    api_key_env: str | None = typer.Option(
+        None, "--api-key-env", help="Env var holding the API key (e.g. OPENAI_API_KEY)."
+    ),
     framing: str | None = typer.Option(None, "--framing", help="Prompt framing: xml | json"),
     reasoning_budget: int | None = typer.Option(
         None, "--reasoning-budget", help="Thinking token budget (0 disables thinking)."
@@ -603,6 +688,9 @@ def translate(
     force: bool = typer.Option(False, "--force", help="Re-translate already completed segments."),
     dry_run: bool = typer.Option(False, "--dry-run", help="Estimate tokens/cost and exit."),
     yes: bool = typer.Option(False, "--yes", "-y", help="Skip confirmation prompt on paid runs."),
+    verbose: bool = typer.Option(
+        False, "--verbose", "-v", help="Print per-request HTTP traces (always saved to `.eoat/eoat.log`)."
+    ),
 ) -> None:
     """Translate segments in `.eoat/segments.jsonl` (or `.eoat/runs/<name>/`) with checkpoints."""
     config = load_config()
@@ -644,15 +732,20 @@ def translate(
         console.print("[dim]Tip: Omit `--chapters` to translate everything, or run `eoat status --chapters`.[/dim]")
         raise typer.Exit(1)
 
-    pending, report = preflight_translation(
-        segments,
-        config,
-        backend=effective_backend,
-        model=effective_model,
-        force=force,
-        chapter_filter=chapter_filter,
-        max_cost_usd=effective_max_cost,
-    )
+    try:
+        pending, report = preflight_translation(
+            segments,
+            config,
+            backend=effective_backend,
+            model=effective_model,
+            force=force,
+            chapter_filter=chapter_filter,
+            max_cost_usd=effective_max_cost,
+            base_url_override=base_url,
+            api_key_env_override=api_key_env,
+        )
+    except (RuntimeError, ValueError) as exc:
+        _fail_cleanly(exc)
     if not pending:
         console.print("[green]All matching segments are already translated.[/green] Use `--force` to re-run.")
         raise typer.Exit()
@@ -676,13 +769,16 @@ def translate(
     def _warn(msg: str) -> None:
         console.print(f"[yellow]Warning:[/yellow] {msg}")
 
+    trace_fn = _make_trace_logger(store, verbose=verbose)
     translator = _create_translator_or_exit(
         config,
         backend_override=backend,
         model_override=model,
         base_url_override=base_url,
+        api_key_env_override=api_key_env,
         timeout_override=timeout,
         on_warning=_warn,
+        on_trace=trace_fn,
     )
     console.print(
         "[dim]Progress checkpoints after every batch. Press Ctrl+C anytime to pause and resume later.[/dim]"
@@ -718,33 +814,51 @@ def translate(
                 max_batches=max_batches,
                 max_cost_usd=effective_max_cost,
                 on_batch=_update,
+                on_warning=_warn,
             )
     except KeyboardInterrupt as exc:
         saved = store.load_segments()
-        done_now = sum(1 for seg in saved if seg.target)
+        scoped_saved = [
+            seg for seg in saved if chapter_filter is None or seg.chapter_index in chapter_filter
+        ]
+        done_now = sum(1 for seg in scoped_saved if seg.target)
         console.print(
-            f"\n[yellow]Paused by user.[/yellow] {done_now}/{len(saved)} segments saved in "
+            f"\n[yellow]Paused by user.[/yellow] {done_now}/{len(scoped_saved)} segments saved in "
             f"{store.segments_path}; re-run `eoat translate` to resume."
         )
         raise typer.Exit(0) from exc
     except BudgetExceededError as exc:
         console.print(f"[yellow]{exc}[/yellow]")
         raise typer.Exit(2) from exc
-    except RuntimeError as exc:
+    except Exception as exc:
         saved = store.load_segments()
-        done_now = sum(1 for seg in saved if seg.target)
+        scoped_saved = [
+            seg for seg in saved if chapter_filter is None or seg.chapter_index in chapter_filter
+        ]
+        done_now = sum(1 for seg in scoped_saved if seg.target)
         console.print(f"[red]Translation stopped on error:[/red] {exc}")
         console.print(
-            f"[yellow]Saved {done_now}/{len(saved)} segments[/yellow] in {store.segments_path}; "
+            f"[yellow]Saved {done_now}/{len(scoped_saved)} segments[/yellow] in {store.segments_path}; "
             "re-run `eoat translate` to resume."
         )
         raise typer.Exit(1) from exc
 
-    done = sum(1 for seg in updated if seg.target)
-    console.print(
-        f"[green]Translation complete:[/green] {done}/{len(updated)} segments translated "
-        f"(run cost: ${run_cost:.4f})."
-    )
+    scoped_updated = [
+        seg for seg in updated if chapter_filter is None or seg.chapter_index in chapter_filter
+    ]
+    done = sum(1 for seg in scoped_updated if seg.target)
+    scope_note = " in selected chapter(s)" if chapter_filter is not None else ""
+    if done < len(scoped_updated):
+        remaining = len(scoped_updated) - done
+        console.print(
+            f"[yellow]Translation paused/incomplete:[/yellow] {done}/{len(scoped_updated)} segments translated"
+            f"{scope_note} ({remaining} remaining; run cost: ${run_cost:.4f}). Re-run `eoat translate` to finish."
+        )
+    else:
+        console.print(
+            f"[green]Translation complete:[/green] {done}/{len(scoped_updated)} segments translated"
+            f"{scope_note} (run cost: ${run_cost:.4f})."
+        )
 
 
 @app.command()
@@ -958,37 +1072,59 @@ def status(
 
 @app.command()
 def models(
-    search: str = typer.Option("", "--search", "-q", help="Filter OpenRouter model IDs/names."),
+    search: str = typer.Option("", "--search", "-q", help="Filter model IDs/names."),
     free: bool = typer.Option(False, "--free", help="Show only `$0` `:free` models."),
     vision: bool = typer.Option(False, "--vision", help="Show only image-capable (VLM OCR) models."),
+    base_url: str | None = typer.Option(
+        None,
+        "--base-url",
+        help="Optional OpenAI-compatible API base URL (defaults to OpenRouter / EOAT_OPENROUTER_BASE_URL).",
+    ),
+    api_key_env: str | None = typer.Option(
+        None, "--api-key-env", help="Optional env var name if the `/models` endpoint requires Bearer auth."
+    ),
     limit: int = typer.Option(30, "--limit", "-n", help="Max rows to display."),
     refresh: bool = typer.Option(False, "--refresh", help="Bypass 24h cache and fetch fresh list."),
 ) -> None:
-    """List OpenRouter models with live token pricing and vision-input support."""
+    """List OpenRouter or custom OpenAI-compatible models with live token pricing and vision support."""
+    api_key = ""
+    if api_key_env:
+        api_key = os.environ.get(api_key_env, "")
+        if not api_key:
+            _fail_cleanly(
+                RuntimeError(f"{api_key_env} environment variable is not set (passed via `--api-key-env`).")
+            )
     try:
-        items = list_openrouter_models(
+        items = list_models(
+            base_url=base_url,
+            api_key=api_key,
             search=search,
             free_only=free,
             vision_only=vision,
             refresh=refresh,
         )
-    except RuntimeError as exc:
+    except (RuntimeError, ValueError) as exc:
         _fail_cleanly(exc)
 
+    label = f"Models ({base_url})" if base_url else "OpenRouter Models"
     if not items:
-        console.print("[yellow]No matching OpenRouter models found.[/yellow]")
+        console.print(f"[yellow]No matching {label.lower()} found.[/yellow]")
         raise typer.Exit(0)
 
     shown = items[: max(1, limit)]
-    table = Table(title=f"OpenRouter Models ({len(shown)} of {len(items)} matching)")
+    table = Table(title=f"{label} ({len(shown)} of {len(items)} matching)")
     table.add_column("Model ID", style="cyan", no_wrap=True)
     table.add_column("Input", style="dim")
     table.add_column("Context", justify="right")
     table.add_column("In $/1M", justify="right")
     table.add_column("Out $/1M", justify="right")
     for m in shown:
-        in_str = "[green]FREE[/green]" if m.is_free else f"${m.prompt_per_million:.3f}"
-        out_str = "[green]FREE[/green]" if m.is_free else f"${m.completion_per_million:.3f}"
+        if m.is_free:
+            in_str = "[green]FREE[/green]"
+            out_str = "[green]FREE[/green]"
+        else:
+            in_str = f"${m.prompt_per_million:.3f}" if m.prompt_per_million is not None else "-"
+            out_str = f"${m.completion_per_million:.3f}" if m.completion_per_million is not None else "-"
         ctx_str = f"{m.context_length:,}" if m.context_length else "-"
         mods = ", ".join(m.input_modalities) if m.input_modalities else "text"
         table.add_row(m.id, mods, ctx_str, in_str, out_str)

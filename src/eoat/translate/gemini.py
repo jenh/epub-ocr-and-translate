@@ -23,6 +23,7 @@ class GeminiTranslator:
         framing: str = "xml",
         temperature: float = 0.3,
         system_prompt: str = "",
+        timeout_seconds: float = 300.0,
     ) -> None:
         try:
             from google import genai
@@ -36,6 +37,7 @@ class GeminiTranslator:
         self.framing = framing
         self.temperature = temperature
         self.system_prompt = system_prompt
+        self.timeout_seconds = timeout_seconds
 
     def translate_batch(
         self,
@@ -58,6 +60,7 @@ class GeminiTranslator:
             system_instruction=messages[0]["content"],
             input=messages[1]["content"],
             generation_config={"temperature": self.temperature},
+            timeout=self.timeout_seconds,
         )
         raw_text = interaction.output_text or ""
         usage = getattr(interaction, "usage", None)
@@ -85,6 +88,7 @@ class GeminiTranslator:
                     system_instruction=single_msgs[0]["content"],
                     input=single_msgs[1]["content"],
                     generation_config={"temperature": self.temperature},
+                    timeout=self.timeout_seconds,
                 )
             except BaseException as exc:
                 if translations:
@@ -128,6 +132,7 @@ class GeminiTranslator:
             system_instruction=system_prompt,
             input=user_prompt,
             generation_config=gen_cfg,
+            timeout=self.timeout_seconds,
         )
         usage = getattr(interaction, "usage", None)
         in_tok = int(getattr(usage, "input_tokens", 0) or getattr(usage, "prompt_tokens", 0) or 0)

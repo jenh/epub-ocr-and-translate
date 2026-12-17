@@ -68,6 +68,10 @@ def test_typst_pdf_builds_target_and_bilingual(tmp_path: Path) -> None:
         full_text = "\n".join(page.get_text() for page in doc)
         assert "Copyright" not in full_text
         assert "https://github.com/jenh/epub-ocr-and-translate" in full_text
+        # Page 4 is Frontmatter (`i`), and Page 5 starts Chapter 1 cleanly at Arabic `1`.
+        assert len(doc) >= 5
+        assert "i" in doc[3].get_text()
+        assert "1" in doc[4].get_text()
     finally:
         doc.close()
 

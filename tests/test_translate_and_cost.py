@@ -168,8 +168,8 @@ def test_openrouter_live_pricing_and_budget_breaker(tmp_path: Path) -> None:
     )
     assert len(warn_report.warnings) >= 2
     assert warn_report.max_cost_usd == 0.50
-    assert any("capped at `--max-cost` $0.5000" in w for w in warn_report.warnings)
-    assert all("Use `--max-cost`" not in w for w in warn_report.warnings)
+    assert any("`--max-cost` $0.5000" in w and "usage.cost" in w for w in warn_report.warnings)
+    assert all("Use `--max-cost` to cap spend" not in w for w in warn_report.warnings)
 
     text_only_report = build_preflight_report(
         stage="ingest",
@@ -648,3 +648,459 @@ def test_list_openrouter_models_and_cli_models_command(tmp_path: Path, monkeypat
     assert res.exit_code == 0
     assert "nvidia/nemotron-3.5-super-vl:free" in res.stdout
     assert "nemotron-text-only" not in res.stdout
+
+
+def test_openai_compatible_backend_pricing_headers_reasoning_and_budget(
+    tmp_path: Path, monkeypatch
+) -> None:
+    from eoat.cost import list_models
+    from eoat.translate.runner import create_translator, preflight_translation
+
+    custom_base = "https://gateway.example.com/v1"
+    monkeypatch.setenv("CUSTOM_GW_KEY", "sk-custom-test")
+    monkeypatch.setenv("EOAT_CACHE_DIR", str(tmp_path / "cache"))
+
+    captured_headers: list[dict[str, str]] = []
+    captured_bodies: list[dict] = []
+    completions_seen = 0
+
+    catalog = {
+        "data": [
+            {
+                "id": "vendor/fast-vlm",
+                "name": "Fast VLM",
+                "context_window": 131072,
+                "features": {"vision": True},
+                "pricing": {"input": 1.0, "output": 4.0, "unit": "per_1m_tokens"},
+            },
+            {
+                "id": "vendor/unpriced-model",
+                "name": "Unpriced Model",
+                "context_window": 65536,
+            },
+        ]
+    }
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal completions_seen
+        if str(request.url) == f"{custom_base}/models":
+            assert request.headers.get("authorization") == "Bearer sk-custom-test"
+            return httpx.Response(200, json=catalog)
+        if str(request.url) == f"{custom_base}/chat/completions":
+            completions_seen += 1
+            captured_headers.append(dict(request.headers))
+            body = json.loads(request.content.decode("utf-8"))
+            captured_bodies.append(body)
+            # First request tests HTTP 400 fallback when strict gateway rejects `reasoning_effort`.
+            if completions_seen == 1 and "reasoning_effort" in body:
+                return httpx.Response(
+                    400,
+                    json={"error": {"message": "Unknown parameter: reasoning_effort"}},
+                )
+            user_text = body["messages"][1]["content"]
+            seg_id = "ch001-p0000" if "ch001-p0000" in user_text else "ch001-p0001"
+            return httpx.Response(
+                200,
+                json={
+                    "choices": [
+                        {"message": {"content": f'<segments><seg id="{seg_id}">OK</seg></segments>'}}
+                    ],
+                    # No usage.cost field: cost must be computed from <base_url>/models pricing.
+                    "usage": {"prompt_tokens": 10_000, "completion_tokens": 5_000},
+                },
+            )
+        return httpx.Response(404)
+
+    client = httpx.Client(transport=httpx.MockTransport(handler))
+
+    listed = list_models(
+        base_url=custom_base,
+        api_key="sk-custom-test",
+        client=client,
+        cache_path=tmp_path / "custom_models.json",
+    )
+    by_id = {m.id: m for m in listed}
+    assert by_id["vendor/fast-vlm"].supports_image is True
+    assert by_id["vendor/fast-vlm"].prompt_per_million == pytest.approx(1.0)
+    assert by_id["vendor/fast-vlm"].completion_per_million == pytest.approx(4.0)
+    assert by_id["vendor/unpriced-model"].is_free is False
+    assert by_id["vendor/unpriced-model"].prompt_per_million is None
+
+    segs = [
+        Segment(id="ch001-p0000", chapter_index=1, seq=0, source="First " * 100),
+        Segment(id="ch001-p0001", chapter_index=1, seq=1, source="Second " * 100),
+    ]
+    cfg = ProjectConfig(source_lang="en", target_lang="fr")
+    cfg.translate.context_budget_chars = 650
+
+    pending, report = preflight_translation(
+        segs,
+        cfg,
+        backend="openai-compatible",
+        model="vendor/fast-vlm",
+        base_url_override=custom_base,
+        api_key_env_override="CUSTOM_GW_KEY",
+        max_cost_usd=0.02,
+        http_client=client,
+    )
+    assert len(pending) == 2
+    assert report.pricing_source == "openai-compatible-live"
+    assert report.estimated_cost_usd is not None and report.estimated_cost_usd > 0.0
+
+    store = ProjectStore(tmp_path)
+    store.save_segments(segs)
+    translator = create_translator(
+        cfg,
+        backend_override="openai-compatible",
+        model_override="vendor/fast-vlm",
+        base_url_override=custom_base,
+        api_key_env_override="CUSTOM_GW_KEY",
+        http_client=client,
+    )
+    with pytest.raises(BudgetExceededError):
+        run_translation(store, cfg, translator, max_cost_usd=0.02)
+
+    assert len(captured_bodies) == 2
+    assert captured_bodies[0]["reasoning_effort"] == "none"
+    assert "reasoning_effort" not in captured_bodies[1]
+    assert "chat_template_kwargs" not in captured_bodies[1]
+    assert "reasoning" not in captured_bodies[1]
+    lower_hdrs = {k.lower() for k in captured_headers[1]}
+    assert "http-referer" not in lower_hdrs
+    assert "x-title" not in lower_hdrs
+
+    saved = store.load_segments()
+    assert saved[0].target == "OK"
+    assert saved[0].cost_usd == pytest.approx(0.03)
+    assert saved[1].target is None
+
+
+def test_openrouter_base_url_isolation_and_env_override(tmp_path: Path, monkeypatch) -> None:
+    from eoat.translate.runner import _resolve_translate_base_url, create_translator
+
+    # `openrouter` must ignore `config.translate.base_url` (e.g. non-8080 llama-server LAN URL).
+    assert (
+        _resolve_translate_base_url("openrouter", "http://127.0.0.1:8081/v1")
+        == "https://openrouter.ai/api/v1"
+    )
+
+    override_base = "https://or-mirror.example.com/api/v1"
+    monkeypatch.setenv("EOAT_OPENROUTER_BASE_URL", override_base)
+    monkeypatch.setenv("OPENROUTER_API_KEY", "sk-or-override")
+    monkeypatch.setenv("EOAT_CACHE_DIR", str(tmp_path / "cache"))
+
+    seen_urls: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen_urls.append(str(request.url))
+        if str(request.url) == f"{override_base}/models":
+            return httpx.Response(
+                200,
+                json={"data": [{"id": "acme/demo", "pricing": {"prompt": "0.000001", "completion": "0.000002"}}]},
+            )
+        if str(request.url) == f"{override_base}/chat/completions":
+            return httpx.Response(
+                200,
+                json={
+                    "choices": [{"message": {"content": '<segments><seg id="s1">Hi</seg></segments>'}}],
+                    "usage": {"prompt_tokens": 10, "completion_tokens": 5},
+                },
+            )
+        return httpx.Response(404)
+
+    client = httpx.Client(transport=httpx.MockTransport(handler))
+    cfg = ProjectConfig(source_lang="en", target_lang="es")
+    cfg.translate.base_url = "http://192.168.1.50:8081/v1"
+    translator = create_translator(
+        cfg,
+        backend_override="openrouter",
+        model_override="acme/demo",
+        http_client=client,
+    )
+    res = translator.translate_batch(
+        [Segment(id="s1", chapter_index=1, seq=0, source="Hello")],
+        source_lang="en",
+        target_lang="es",
+        glossary=[],
+    )
+    assert res.translations == {"s1": "Hi"}
+    assert f"{override_base}/models" in seen_urls
+    assert f"{override_base}/chat/completions" in seen_urls
+
+
+def test_pricing_unit_non_finite_guards_and_invalid_catalog_not_cached(tmp_path: Path, monkeypatch) -> None:
+    from eoat.cost import _default_cache_path, _load_models_catalog, _parse_model_pricing
+
+    monkeypatch.setenv("EOAT_CACHE_DIR", str(tmp_path / "cache"))
+
+    assert _parse_model_pricing({"id": "m", "pricing": {"input": 2.5, "output": 10.0}}) is None
+    assert (
+        _parse_model_pricing(
+            {"id": "m", "pricing": {"input": 2.5, "output": 10.0, "unit": "per_1k_tokens"}}
+        )
+        is None
+    )
+
+    per_tok = _parse_model_pricing(
+        {"id": "m", "pricing": {"input": 0.000002, "output": 0.000008, "unit": "per_token"}}
+    )
+    assert per_tok is not None
+    assert per_tok.prompt_per_token == pytest.approx(0.000002)
+    assert per_tok.completion_per_token == pytest.approx(0.000008)
+
+    for bad in ("nan", "inf", "-inf", -0.01, -1, True):
+        assert _parse_model_pricing({"id": "m", "pricing": {"prompt": bad, "completion": "0.000001"}}) is None
+        assert (
+            _parse_model_pricing(
+                {"id": "m", "pricing": {"input": bad, "output": 1.0, "unit": "per_1m_tokens"}}
+            )
+            is None
+        )
+
+    # Non-catalog 200 OK JSON must NOT be written to disk cache.
+    bad_url = "https://broken-catalog.example.com/v1/models"
+    bad_client = httpx.Client(
+        transport=httpx.MockTransport(lambda _req: httpx.Response(200, json={"error": "not a catalog"}))
+    )
+    assert _load_models_catalog(models_url=bad_url, client=bad_client) is None
+    assert not _default_cache_path(bad_url).exists()
+
+
+def test_openai_compatible_default_localhost_and_cli_models(tmp_path: Path, monkeypatch) -> None:
+    from typer.testing import CliRunner
+
+    from eoat.cli import app
+    from eoat.cost import _default_cache_path, models_url_for_base_url
+    from eoat.translate.runner import (
+        _resolve_translate_base_url,
+        create_translator,
+        preflight_translation,
+    )
+
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("OPENAI_API_KEY", "sk-test-openai-compat")
+    monkeypatch.setenv("EOAT_CACHE_DIR", str(tmp_path / "cache"))
+
+    cfg = ProjectConfig(source_lang="ru", target_lang="en")
+    assert _resolve_translate_base_url("openai-compatible", cfg.translate.base_url) == ""
+    assert (
+        _resolve_translate_base_url(
+            "openai-compatible", cfg.translate.base_url, "http://localhost:8080/v1/"
+        )
+        == "http://localhost:8080/v1"
+    )
+
+    with pytest.raises(RuntimeError, match="Specify `--base-url`"):
+        create_translator(
+            cfg,
+            backend_override="openai-compatible",
+            model_override="vendor/demo",
+        )
+
+    requests_seen: list[str] = []
+    client = httpx.Client(
+        transport=httpx.MockTransport(
+            lambda req: (requests_seen.append(str(req.url)) or httpx.Response(500))
+        )
+    )
+    segs = [Segment(id="ch001-p0000", chapter_index=1, seq=0, source="Hello world.")]
+    _, report = preflight_translation(
+        segs,
+        cfg,
+        backend="openai-compatible",
+        model="vendor/demo",
+        http_client=client,
+    )
+    assert requests_seen == []
+    assert report.pricing_source == "unpriced-paid"
+
+    runner = CliRunner()
+    assert runner.invoke(app, ["init", "-s", "ru", "-t", "en", "--no-install-ocr"]).exit_code == 0
+    ProjectStore(tmp_path).save_segments(segs)
+
+    res_translate = runner.invoke(
+        app,
+        ["translate", "--backend", "openai-compatible", "--model", "vendor/demo", "--yes"],
+    )
+    assert res_translate.exit_code == 1
+    assert "Specify `--base-url`" in res_translate.stdout
+    assert "Traceback" not in res_translate.stdout
+
+    res_glossary = runner.invoke(
+        app,
+        ["glossary", "--backend", "openai-compatible", "--model", "vendor/demo", "--yes"],
+    )
+    assert res_glossary.exit_code == 1
+    assert "Specify `--base-url`" in res_glossary.stdout
+    assert "Traceback" not in res_glossary.stdout
+
+    with pytest.raises(ValueError, match="Invalid base URL"):
+        models_url_for_base_url("api.example.com/v1")
+
+    res_bad_cli = runner.invoke(app, ["models", "--base-url", "htps://api.example.com/v1"])
+    assert res_bad_cli.exit_code == 1
+    assert "Invalid base URL" in res_bad_cli.stdout
+
+    custom_base = "https://gateway.example.com/v1"
+    catalog = {
+        "data": [
+            {
+                "id": "vendor/vision-pro",
+                "name": "Vision Pro",
+                "context_window": 131072,
+                "features": {"vision": True},
+                "pricing": {"input": 1.25, "output": 5.0, "unit": "per_1m_tokens"},
+            },
+            {
+                "id": "vendor/unknown-unit-vlm",
+                "name": "Unknown Unit VLM",
+                "context_window": 65536,
+                "features": {"vision": True},
+                "pricing": {"input": 2.5, "output": 10.0, "unit": "per_1k_tokens"},
+            },
+        ]
+    }
+    cache_file = _default_cache_path(models_url_for_base_url(custom_base))
+    cache_file.parent.mkdir(parents=True, exist_ok=True)
+    cache_file.write_text(json.dumps(catalog), encoding="utf-8")
+
+    res = runner.invoke(app, ["models", "--base-url", custom_base, "--vision"])
+    assert res.exit_code == 0
+    assert f"Models ({custom_base})" in res.stdout
+    assert "vendor/vision-pro" in res.stdout
+    assert "$1.250" in res.stdout
+    assert "vendor/unknown-unit-vlm" in res.stdout
+    assert "FREE" not in res.stdout
+
+    res_missing_env = runner.invoke(
+        app,
+        ["models", "--base-url", custom_base, "--api-key-env", "MISSING_TEST_KEY"],
+    )
+    assert res_missing_env.exit_code == 1
+    assert "MISSING_TEST_KEY" in res_missing_env.stdout
+
+
+def test_api_error_json_retry_warnings_unmetered_budget_and_incomplete_cli(
+    tmp_path: Path, monkeypatch
+) -> None:
+    from typer.testing import CliRunner
+
+    from eoat.cli import app
+    from eoat.translate.openai_compat import OpenAICompatTranslator
+
+    # 1. Embedded HTTP 200 {"error": ...} raises clean RuntimeError instead of KeyError.
+    err_client = httpx.Client(
+        transport=httpx.MockTransport(
+            lambda _req: httpx.Response(
+                200,
+                json={"error": {"message": "Provider timeout", "code": 408}},
+            )
+        )
+    )
+    err_tr = OpenAICompatTranslator(
+        backend_name="openai-compatible",
+        base_url="https://api.example.com/v1",
+        model="vendor/m",
+        api_key="sk-test",
+        http_client=err_client,
+    )
+    with pytest.raises(RuntimeError, match="Provider timeout"):
+        err_tr.translate_batch(
+            [Segment(id="s1", chapter_index=1, seq=0, source="Hi")],
+            source_lang="en",
+            target_lang="es",
+            glossary=[],
+        )
+
+    # 2. Missing XML tags emit retry warning + trace log, unmetered --max-cost warns once,
+    # and incomplete CLI exit reports paused/incomplete (never green "complete").
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("OPENAI_API_KEY", "sk-unmetered")
+    monkeypatch.setenv("EOAT_CACHE_DIR", str(tmp_path / "cache"))
+    store = ProjectStore(tmp_path)
+    segs = [
+        Segment(id="ch001-p0000", chapter_index=1, seq=0, source="One"),
+        Segment(id="ch001-p0001", chapter_index=1, seq=1, source="Two"),
+    ]
+    store.save_segments(segs)
+    cfg = ProjectConfig(source_lang="en", target_lang="es")
+
+    warnings_seen: list[str] = []
+    traces_seen: list[str] = []
+    calls = 0
+
+    def partial_handler(req: httpx.Request) -> httpx.Response:
+        nonlocal calls
+        if req.url.path.endswith("/models"):
+            return httpx.Response(200, json={"data": []})
+        calls += 1
+        if calls == 1:
+            return httpx.Response(
+                200,
+                json={
+                    "choices": [{"message": {"content": '<segments><seg id="ch001-p0000">Uno</seg></segments>'}}],
+                    "usage": {"prompt_tokens": 10, "completion_tokens": 5},
+                },
+            )
+        # Fallback retry returns empty segments XML -> segment stays untranslated.
+        return httpx.Response(
+            200,
+            json={
+                "choices": [{"message": {"content": "<segments></segments>"}}],
+                "usage": {"prompt_tokens": 5, "completion_tokens": 3},
+            },
+        )
+
+    part_tr = OpenAICompatTranslator(
+        backend_name="openai-compatible",
+        base_url="https://unpriced.example.com/v1",
+        model="vendor/m",
+        api_key="sk-unmetered",
+        http_client=httpx.Client(transport=httpx.MockTransport(partial_handler)),
+        on_warning=warnings_seen.append,
+        on_trace=traces_seen.append,
+    )
+    run_translation(store, cfg, part_tr, max_cost_usd=1.0, on_warning=warnings_seen.append)
+    assert any("missed 1/2 segment" in w for w in warnings_seen)
+    assert any("could not parse translation for 1 segment" in w for w in warnings_seen)
+    assert any("cannot meter this run" in w for w in warnings_seen)
+    assert len(traces_seen) == 2
+
+    # Reset and verify CLI prints paused/incomplete (never green "complete") on --max-batches 1.
+    store.save_segments(segs)
+    (tmp_path / "eoat.toml").write_text(
+        'source_lang = "en"\ntarget_lang = "es"\n[translate]\nbackend = "llama-server"\n',
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(
+        "eoat.cli.create_translator",
+        lambda *_a, **_kw: OpenAICompatTranslator(
+            backend_name="llama-server",
+            base_url="http://localhost:8080/v1",
+            model="local-m",
+            http_client=httpx.Client(
+                transport=httpx.MockTransport(
+                    lambda _r: httpx.Response(
+                        200,
+                        json={
+                            "choices": [{"message": {"content": '<segments><seg id="ch001-p0000">Uno</seg></segments>'}}],
+                            "usage": {"prompt_tokens": 5, "completion_tokens": 2},
+                        },
+                    )
+                )
+            ),
+        ),
+    )
+    cfg_segs = [
+        Segment(id="ch001-p0000", chapter_index=1, seq=0, source="A " * 400),
+        Segment(id="ch001-p0001", chapter_index=1, seq=1, source="B " * 400),
+    ]
+    store.save_segments(cfg_segs)
+    (tmp_path / "eoat.toml").write_text(
+        'source_lang = "en"\ntarget_lang = "es"\n[translate]\nbackend = "llama-server"\ncontext_budget_chars = 600\n',
+        encoding="utf-8",
+    )
+    res = CliRunner().invoke(app, ["translate", "--max-batches", "1", "--yes"])
+    assert res.exit_code == 0
+    assert "Translation paused/incomplete" in res.stdout
+    assert "Translation complete:" not in res.stdout

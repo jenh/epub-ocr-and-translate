@@ -47,15 +47,7 @@
   },
 )
 
-#counter(page).update(1)
-
-#for chapter in data.chapters [
-  #if chapter.index > 0 [
-    #pagebreak(weak: true)
-    #heading(level: 1)[#chapter.title]
-    #v(0.25in)
-  ]
-
+#let render_bilingual_segments(chapter) = [
   #for seg in chapter.segments [
     #if layout_mode == "side-by-side" [
       #set par(justify: false)
@@ -73,5 +65,28 @@
         #seg.target
       ]
     ]
+  ]
+]
+
+#let frontmatter_chapters = data.chapters.filter(c => c.index == 0)
+#let body_chapters = data.chapters.filter(c => c.index > 0)
+
+#if frontmatter_chapters.len() > 0 [
+  #set page(numbering: "i")
+  #counter(page).update(1)
+  #for chapter in frontmatter_chapters [
+    #render_bilingual_segments(chapter)
+  ]
+]
+
+#if body_chapters.len() > 0 [
+  #pagebreak(weak: true)
+  #set page(numbering: "1")
+  #counter(page).update(1)
+  #for chapter in body_chapters [
+    #pagebreak(weak: true)
+    #heading(level: 1)[#chapter.title]
+    #v(0.25in)
+    #render_bilingual_segments(chapter)
   ]
 ]

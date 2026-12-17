@@ -2,14 +2,14 @@
 
 > **Branch note:** `main` is EOAT v2. The original 2018–2019 OpenNMT-py + bash v1 release remains preserved on `master` / `v1-legacy` (tag `v1.0.0`) and archived under [`legacy/`](legacy/README.md).
 
-**Local-first, zero-cost-friendly toolkit to ingest scanned or digital PDFs/EPUBs, translate them with local LLMs (`llama-server` / Ollama), OpenRouter, offline NMT (`ctranslate2`), or Gemini, publish clean EPUB3 and Typst PDFs (including bilingual editions), and export structured JSONL / XML / golden-prompt datasets.**
+**Local-first, zero-cost-friendly toolkit to ingest scanned or digital PDFs/EPUBs, translate them with local LLMs (`llama-server` / Ollama), OpenRouter, any OpenAI-compatible gateway, offline NMT (`ctranslate2`), or Gemini, publish clean EPUB3 and Typst PDFs (including bilingual editions), and export structured JSONL / XML / golden-prompt datasets.**
 
 ## Cool New Features
 - **Run `$0` against local models (`llama-server`, Ollama, LM Studio):** Omit `--backend` and `--model` to auto-discover whatever model you're running locally (tuned for 8 GB RAM hosts with `--reasoning-budget 0` and compact XML-tagged batches).
-- **`--dry-run` cost & token estimates on every stage:** Preview page/chunk/segment counts, estimated input/output tokens, live OpenRouter spend, vision-compatibility checks, and active `--max-cost` circuit breakers across `ingest`, `glossary`, and `translate` before spending a cent.
-- **Built-in free & vision model search (`eoat models`):** Browse OpenRouter's live catalog right from your CLI (`eoat models --free`, `eoat models --vision --search flash`) to spot `$0` `:free` endpoints, image-capable VLM OCR models, context lengths, and per-1M token rates.
+- **`--dry-run` cost & token estimates on every stage:** Preview page/chunk/segment counts, estimated input/output tokens, live `/models` pricing (OpenRouter or `--base-url`), vision-compatibility checks, and `--max-cost` warnings before running inference (clearly noting when an endpoint doesn't publish token prices so you can bound runs with `--max-batches`).
+- **Built-in free & vision model search (`eoat models`):** Browse OpenRouter's live catalog—or any OpenAI-compatible `--base-url` endpoint—right from your CLI (`eoat models --free`, `eoat models --vision --search flash`) to spot `$0` `:free` endpoints, image-capable VLM OCR models, context lengths, and per-1M token rates.
 - **Archival-grade VLM OCR + script-mismatch detection:** Automatically catches wrong-language legacy PDF text layers (such as Latin OCR over Armenian scans), falls back to page-checkpointed Vision LLM OCR when historical fonts/borders trip up Tesseract, and resumes mid-book after `Ctrl+C` or `--max-cost`.
-- **Target, bilingual, & `--mode source` publishing + eval exports:** Compile clean EPUB3s and 6×9" Typst PDFs (`interlinear`, `side-by-side`, or re-typeset `--mode source` archival editions), A/B test models via `--run <name>`, and grab aligned `lang:lang` strings straight from `.eoat/segments.jsonl` or `eoat export` (`golden-jsonl`, `chat-jsonl`, `tmx`, `xml`).
+- **Target, bilingual, & `--mode source` publishing + eval exports:** Compile clean EPUB3s and 6×9" Typst PDFs (`interlinear`, `side-by-side`, or re-typeset `--mode source` archival editions, with Roman-numeral frontmatter separated cleanly from Chapter 1), A/B test models via `--run <name>`, and grab aligned `lang:lang` strings straight from `.eoat/segments.jsonl` or `eoat export` (`golden-jsonl`, `chat-jsonl`, `tmx`, `xml`).
 
 ## What Changed in v2
 - **No ImageMagick / `policy.xml` / Poppler / GNU `sed` hacks:** PyMuPDF extracts native PDF text layers directly, detects garbled legacy OCR layers automatically, applies fast grayscale/contrast cleanup (`--preprocess`), auto-maps Tesseract language codes from `source_lang`, and checkpoints pages so `ingest` is resumable.
@@ -73,9 +73,10 @@ When using Option B, either keep that virtualenv activated before `cd`ing into y
 
 ---
 
-## Choosing Local vs. Cloud (`OpenRouter` / `Gemini`)
+## Choosing Local vs. Cloud (`OpenRouter` / `OpenAI-Compatible` / `Gemini`)
 
 - **OpenRouter (Fastest, Pennies per Book):** Calling hosted models via `OPENROUTER_API_KEY` is usually **much faster** — an entire 13-page archival pamphlet runs end-to-end (VLM OCR + glossary + translation) for around **$0.02–$0.03** on cheap models like `google/gemini-3.5-flash-lite` (less than a tenth of a cent per batch/page!), or **$0.00** on `:free` models (subject to rate limits).
+- **Any OpenAI-Compatible Cloud Gateway (`--backend openai-compatible`):** Point `ingest`, `glossary`, `translate`, and `models` at any OpenAI-compatible `--base-url` with `--api-key-env` (and check `eoat models --base-url ...` first to confirm whether live pricing is exposed).
 - **100% Local (`llama-server` + Tesseract + Typst):** Runs completely offline with zero API spend and total privacy — ideal if you have the hardware, time, and want everything local.
 
 ---
@@ -180,15 +181,17 @@ eoat translate --backend gemini --model gemini-4-hydrogen --max-cost 5.00
 Tesseract is free and fast on modern prints, but struggles on **19th-century/archival typefaces, italic scripts, ornate page borders, low-DPI scans, dense diacritics, or mixed-script pages**. `eoat ingest` automatically flags wrong-script legacy OCR layers on scanned PDFs and prints a tip if Tesseract output still looks noisy; when that happens, switch to a multimodal Vision LLM with a `--max-cost` cap:
 
 ```bash
-# Option A: Page-by-page VLM OCR via OpenRouter (uses .env or OPENROUTER_API_KEY; resumes per page!)
+# Option A: Page-by-page VLM OCR via OpenRouter or any OpenAI-compatible vision endpoint (resumes per page!)
 eoat ingest scanned_book.pdf --backend openrouter --vision-model "google/gemini-3.5-flash-lite" --max-cost 0.50 --force
+# Or custom OpenAI-compatible gateway (verify `/models` pricing first if relying on `--max-cost`):
+# eoat ingest scanned_book.pdf --backend openai-compatible --base-url https://api.example.com/v1 --api-key-env MY_KEY --vision-model "vendor/vlm"
 # Browse other vision models & live prices (`:free` tiers vary in accuracy/rate limits): `eoat models --vision`
 
 # Option B: Full-PDF transcription in one call via direct Gemini SDK (`pip install -e ".[gemini]"`)
-eoat ingest scanned_book.pdf --backend gemini --max-cost 1.00 --force
+eoat ingest scanned_book.pdf --backend gemini --force
 ```
 
-OpenRouter VLM OCR checkpoints each completed page in `.eoat/ingest_pages.jsonl`, so if `--max-cost` stops partway through or you hit `Ctrl+C`, re-running `eoat ingest` (without `--force`) resumes from the next page without re-paying for completed pages. (`--backend gemini` uploads the whole PDF in one call.)
+OpenRouter and OpenAI-compatible VLM OCR checkpoint each completed page in `.eoat/ingest_pages.jsonl`, so if `--max-cost` stops partway through or you hit `Ctrl+C`, re-running `eoat ingest` (without `--force`) resumes from the next page without re-paying for completed pages. (`--backend gemini` uploads the whole PDF in one call.) Note that `--timeout` applies **per HTTP request**, so if a `:free` router triggers per-segment retries, EOAT warns and logs request timings to `.eoat/eoat.log` (pass `--verbose` on `eoat translate` to watch live).
 
 ---
 

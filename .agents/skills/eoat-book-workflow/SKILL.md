@@ -48,8 +48,9 @@ Always preview with `--dry-run` before running paid API calls (note that `--dry-
 
 ## 4. Troubleshooting Checklist
 
-- **Legacy garbled text layer:** `eoat ingest` detects wrong-script text automatically; switch to VLM OCR (`openrouter`, `openai-compatible`, or `gemini`) with `--force` to bypass bad text layers.
-- **Run appears frozen at `0%` (especially `openrouter/free`):**
+- **Legacy garbled text layer:** `eoat ingest` detects wrong-script text automatically; switch `--backend` to VLM OCR (`openrouter`, `openai-compatible`, or `gemini`) to bypass bad text layers, adding `--force` if pages were already ingested (it discards saved page checkpoints and restarts from page 1).
+- **`eoat translate` appears frozen at `0%` (especially `openrouter/free`):**
   - `--timeout` (default `300s`) applies **per HTTP request**, not per batch; if XML `<seg>` tags are dropped, EOAT warns and retries missing segments individually.
   - Re-run with `--timeout 30 --max-batches 1 --verbose` and inspect `.eoat/eoat.log` for HTTP statuses and per-request timing.
-- **Interrupted or partial runs:** Pressing `Ctrl+C` (or hitting `--max-cost`) preserves `.eoat/ingest_pages.jsonl`, `.eoat/glossary.json`, and `.eoat/runs/<name>/segments.jsonl`; re-run without `--force` to resume cleanly.
+  - For a slow `eoat glossary`, use `--timeout 30 --max-chunks 1` and a smaller `--chunk-chars` (glossary has no `--verbose` / `--max-batches`).
+- **Interrupted or partial runs:** Pressing `Ctrl+C` (or hitting `--max-cost`) preserves completed work; re-run without `--force` to resume cleanly. Checkpoints live in `.eoat/ingest_pages.jsonl` (ingest), `.eoat/glossary.json` and `.eoat/segments.jsonl` (no `--run`), or `.eoat/runs/<name>/glossary.json` and `.eoat/runs/<name>/segments.jsonl` (with `--run <name>`).

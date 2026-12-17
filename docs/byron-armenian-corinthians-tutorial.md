@@ -80,7 +80,7 @@ eoat ingest corinthians_hy.pdf \
   --max-cost 0.10
 ```
 
-> **Budget, retries, & resume notes:** All 13 pages cost roughly **$0.01** with `google/gemini-3.5-flash-lite`. If `--max-cost` halts or you press `Ctrl+C`, completed pages stay saved in `.eoat/ingest_pages.jsonl`; re-run without `--force` to resume. Note that `--max-cost` only enforces spend when the endpoint publishes `/models` pricing or returns `usage.cost` (for unpriced endpoints like Google's `/v1beta/openai`, `eoat models` shows `-` so use small PDFs or `--max-batches`). You can list `:free` vision endpoints with `eoat models --vision --free`, though free routers frequently rate-limit or struggle on historical non-Latin scripts.
+> **Budget, retries, & resume notes:** All 13 pages cost roughly **$0.01** with `google/gemini-3.5-flash-lite`. If `--max-cost` halts or you press `Ctrl+C`, completed pages stay saved in `.eoat/ingest_pages.jsonl`; re-run without `--force` to resume. Note that `--max-cost` only enforces spend when the endpoint publishes `/models` pricing or returns `usage.cost` (for unpriced endpoints like Google's `/v1beta/openai`, `eoat models` shows `-`, so test on a small PDF first). You can list `:free` vision endpoints with `eoat models --vision --free`, though free routers frequently rate-limit or struggle on historical non-Latin scripts.
 
 Check the detected chapters/sections, and optionally build a clean re-typeset edition of the OCR'd Classical Armenian source (`--mode source`) to proof OCR before spending translation tokens:
 
@@ -107,7 +107,7 @@ eoat translate \
 >
 > Note: If an OpenRouter provider rejects `reasoning_budget = 0` (`"Reasoning is mandatory..."`), EOAT warns once and automatically switches to minimal/default reasoning for the rest of the run.
 >
-> **Debugging slow endpoints or testing single chapters:** Pass `--chapters 1` (`eoat translate` scopes completion cleanly to the selected chapters), `--timeout 30` (timeout is per HTTP request; EOAT warns if a router like `openrouter/free` falls back to single-segment retries), and `--verbose` (also saved to `.eoat/eoat.log`). Typst PDFs render any `ch000` frontmatter with Roman numerals (`i, ii...`) and start Chapter 1 cleanly at page `1`.
+> **Debugging slow endpoints or testing single chapters:** Pass `--chapters 1` (`eoat translate` scopes completion cleanly to the selected chapters), `--timeout 30` (timeout is per HTTP request; EOAT warns if a router like `openrouter/free` falls back to single-segment retries), and `--verbose` (also saved to `.eoat/eoat.log`).
 
 ### 4. Build target & bilingual study editions
 
@@ -120,6 +120,8 @@ Inspect `dist/` (compare against the bundled previews in [`examples/byron-corint
 - `dist/book_source.pdf` and `dist/book_source.epub` (clean re-typeset Armenian source)
 - `dist/book_en.pdf` and `dist/book_en.epub`
 - `dist/book_bilingual.pdf` and `dist/book_bilingual.epub`
+
+Typst PDFs number any `ch000` frontmatter with Roman numerals (`i, ii, ...`) and start Chapter 1 at page `1`.
 
 ---
 

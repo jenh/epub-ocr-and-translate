@@ -6,10 +6,10 @@
 
 ## Cool New Features
 - **Run `$0` against local models (`llama-server`, Ollama, LM Studio):** Omit `--backend` and `--model` to auto-discover whatever model you're running locally (tuned for 8 GB RAM hosts with `--reasoning-budget 0` and compact XML-tagged batches).
-- **`--dry-run` cost & token estimates on every stage:** Preview page/chunk/segment counts, estimated input/output tokens, live `/models` pricing (OpenRouter or `--base-url`), vision-compatibility checks, and `--max-cost` warnings before running inference (clearly noting when an endpoint doesn't publish token prices so you can bound runs with `--max-batches`).
+- **`--dry-run` cost & token estimates on every stage:** Preview page/chunk/segment counts, estimated input/output tokens, live `/models` pricing (OpenRouter or `--base-url`), vision-compatibility checks, and `--max-cost` warnings before running inference.
 - **Built-in free & vision model search (`eoat models`):** Browse OpenRouter's live catalog—or any OpenAI-compatible `--base-url` endpoint—right from your CLI (`eoat models --free`, `eoat models --vision --search flash`) to spot `$0` `:free` endpoints, image-capable VLM OCR models, context lengths, and per-1M token rates.
 - **Archival-grade VLM OCR + script-mismatch detection:** Automatically catches wrong-language legacy PDF text layers (such as Latin OCR over Armenian scans), falls back to page-checkpointed Vision LLM OCR when historical fonts/borders trip up Tesseract, and resumes mid-book after `Ctrl+C` or `--max-cost`.
-- **Target, bilingual, & `--mode source` publishing + eval exports:** Compile clean EPUB3s and 6×9" Typst PDFs (`interlinear`, `side-by-side`, or re-typeset `--mode source` archival editions, with Roman-numeral frontmatter separated cleanly from Chapter 1), A/B test models via `--run <name>`, and grab aligned `lang:lang` strings straight from `.eoat/segments.jsonl` or `eoat export` (`golden-jsonl`, `chat-jsonl`, `tmx`, `xml`).
+- **Target, bilingual, & `--mode source` publishing + eval exports:** Compile clean EPUB3s and 6×9" Typst PDFs (`interlinear`, `side-by-side`, or re-typeset `--mode source` archival editions), A/B test models via `--run <name>`, and grab aligned `lang:lang` strings straight from `.eoat/segments.jsonl` or `eoat export` (`golden-jsonl`, `chat-jsonl`, `tmx`, `xml`).
 
 ## What Changed in v2
 - **No ImageMagick / `policy.xml` / Poppler / GNU `sed` hacks:** PyMuPDF extracts native PDF text layers directly, detects garbled legacy OCR layers automatically, applies fast grayscale/contrast cleanup (`--preprocess`), auto-maps Tesseract language codes from `source_lang`, and checkpoints pages so `ingest` is resumable.
@@ -165,14 +165,14 @@ eoat ingest scanned_book.pdf --backend openai-compatible --base-url https://api.
   --api-key-env MY_PROVIDER_API_KEY --vision-model "vendor/vision-model" --max-cost 0.50
 ```
 
-> **Note on unpriced endpoints & `--max-cost`:** `--max-cost` only meters spend when the endpoint publishes `/models` pricing or returns `usage.cost` on responses. If `eoat models --base-url ...` shows `-` for token prices, bound test runs with `--max-batches` (for `translate`) or small PDFs (for `ingest`). Pass `--verbose` on `eoat translate` to print live request traces (always logged to `.eoat/eoat.log`).
+> **Note on unpriced endpoints & `--max-cost`:** `--max-cost` only meters spend when the endpoint publishes `/models` pricing or returns `usage.cost` on responses. If `eoat models --base-url ...` shows `-` for token prices, bound test runs with `--max-batches` (for `translate`) or small PDFs (for `ingest`). On `eoat translate`, `--timeout` applies **per HTTP request** (not per batch); if a `:free` router drops XML `<seg>` tags, EOAT warns and retries the missing segments individually. Pass `--verbose` to print live request traces (always logged to `.eoat/eoat.log`).
 
 For direct Gemini PDF understanding (native multimodal PDF transcription) or Gemini translation, install the optional `[gemini]` extra first (`pip install -e ".[gemini]"`):
 
 ```bash
 # Add GEMINI_API_KEY=... inside .env using your editor (keeps secrets out of shell history)
 nano .env
-eoat ingest scanned_book.pdf --backend gemini --max-cost 1.00
+eoat ingest scanned_book.pdf --backend gemini
 eoat translate --backend gemini --model gemini-4-hydrogen --max-cost 5.00
 ```
 
@@ -191,7 +191,7 @@ eoat ingest scanned_book.pdf --backend openrouter --vision-model "google/gemini-
 eoat ingest scanned_book.pdf --backend gemini --force
 ```
 
-OpenRouter and OpenAI-compatible VLM OCR checkpoint each completed page in `.eoat/ingest_pages.jsonl`, so if `--max-cost` stops partway through or you hit `Ctrl+C`, re-running `eoat ingest` (without `--force`) resumes from the next page without re-paying for completed pages. (`--backend gemini` uploads the whole PDF in one call.) Note that `--timeout` applies **per HTTP request**, so if a `:free` router triggers per-segment retries, EOAT warns and logs request timings to `.eoat/eoat.log` (pass `--verbose` on `eoat translate` to watch live).
+OpenRouter and OpenAI-compatible VLM OCR checkpoint each completed page in `.eoat/ingest_pages.jsonl`, so if `--max-cost` stops partway through or you hit `Ctrl+C`, re-running `eoat ingest` (without `--force`) resumes from the next page without re-paying for completed pages. `--backend gemini` uploads the whole PDF in one call, so `--max-cost` can't stop it partway: test on a small PDF first.
 
 ---
 

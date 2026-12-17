@@ -36,7 +36,7 @@ EOAT v2 is a staged, resumable Python 3.11+ package (`src/eoat/`) designed for t
 2. **XML framing attributes:** `build_llm_messages` emits `<seg id="..." kind="...">`. Parsers must tolerate arbitrary attributes on `<seg ...>` and never store raw `<segments>` / `<seg>` wrapper tags as `target`.
 3. **Zero live spend or host cache pollution in tests:** All unit tests mock HTTP via `httpx.MockTransport` and use `tests/conftest.py`'s autouse `EOAT_CACHE_DIR` fixture (`tmp_path`) so tests never make live API calls or overwrite `~/.cache/eoat/openrouter_models.json`.
 4. **Spelled-out language names for LLMs:** Always pass unambiguous language labels (`format_lang_prompt`) rather than bare ISO codes (prevents models misinterpreting codes like `mt` as Spanish).
-5. **Provider credential & pricing isolation:** Never inherit custom gateway `base_url` or `api_key_env` into `openrouter` (only honor explicit CLI flags or `EOAT_OPENROUTER_*` env vars), never treat missing/partial input/output token pricing as `$0` free, and never claim `--max-cost` caps unmetered endpoints.
+5. **Provider credential & pricing isolation:** Never inherit custom gateway `base_url` or `api_key_env` into `openrouter` (only honor explicit `--base-url` / `--api-key-env` flags, `EOAT_OPENROUTER_BASE_URL`, and `OPENROUTER_API_KEY`), never treat missing/partial input/output token pricing as `$0` free, and never claim `--max-cost` caps unmetered endpoints.
 
 ## Development & Verification
 ```bash

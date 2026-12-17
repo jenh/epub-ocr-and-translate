@@ -19,29 +19,31 @@ Help the user run `eoat` safely, cheaply, and reproducibly without polluting the
    `eoat init -s <src_iso> -t <tgt_iso> --title "<Title>" --author "<Author>" --install-ocr`
    (Use `--no-install-ocr` if using only VLM OCR or digital EPUB/MD/TXT.)
 
-## 2. Choose Backend & Verify Pricing Before Spending
+## 2. Ask Backend, Time Tradeoffs & Price Cap Before Spending
 
-- **Local (`$0`, offline):** Use `llama-server` (`http://localhost:8080/v1`) and omit `--backend` / `--model` on `eoat glossary` and `eoat translate`. Use Tesseract (`auto`) for clean modern scans.
-- **OpenRouter (`--backend openrouter`, `OPENROUTER_API_KEY`):** Discover models first:
-  `eoat models --free` or `eoat models --vision --search flash`
-- **Custom OpenAI-compatible gateway (`--backend openai-compatible --base-url <url> --api-key-env <ENV>`):** Always query `/models` first:
-  `eoat models --base-url <url> --api-key-env <ENV>`
-  - If `In $/1M` / `Out $/1M` show `-` (unpriced — e.g. Google `/v1beta/openai` or OpenAI `/v1/models`), **`--max-cost` cannot meter spend** unless the endpoint returns `usage.cost`. Bound runs with `--max-batches` / `--chapters` for `translate` and small PDF page slices for `ingest`.
-- **Direct Gemini (`--backend gemini`, `GEMINI_API_KEY`, requires `.[gemini]` extra):** Uses native full-PDF ingestion; does not read `/models` pricing, so test on small PDFs / `--max-batches` first.
+Before configuring a cloud key or running any model stage, **explain the options clearly and ask the user** (1) which backend/model they want and (2) what **price cap (`--max-cost` USD)**—or batch/page cap if unpriced—they want enforced:
+
+- **Local (`$0`, offline, private):** `llama-server` (`http://localhost:8080/v1`, omit `--backend` / `--model` on `glossary`/`translate`) + Tesseract (`auto` for clean scans). *Speed:* slower on 8 GB RAM hosts (minutes to hours for full books).
+- **OpenRouter `:free` (`$0`):** Discover pinned `:free` endpoints first with `eoat models --free` (or `--vision --free`). *Speed:* variable; subject to rate limits and slower routers (avoid `openrouter/free` if formatting fails).
+- **OpenRouter paid (`OPENROUTER_API_KEY`):** Fast, typically seconds to a few minutes and pennies per pamphlet on models like `google/gemini-3.5-flash-lite` or `google/gemini-3.8-flash` (`eoat models --vision --search flash`). Exposes live pricing + `usage.cost` so `--max-cost` halts cleanly.
+- **Custom OpenAI-compatible gateway (`--backend openai-compatible --base-url <url> --api-key-env <ENV>`):** Always query `eoat models --base-url <url> --api-key-env <ENV>` first. If `In $/1M` / `Out $/1M` show `-` (e.g., Google `/v1beta/openai` or OpenAI `/v1/models`), **`--max-cost` cannot meter spend** unless `usage.cost` is returned—ask for `--max-batches` / `--chapters` (or small PDF page slices for `ingest`) instead.
+- **Direct Gemini (`--backend gemini`, `GEMINI_API_KEY`, `.[gemini]`):** Native full-PDF ingestion; does not read `/models` pricing and cannot pause mid-PDF via `--max-cost`.
 
 When giving terminal commands to the user, format each command on a **single line** (avoid trailing `\` line continuations that break copy-paste).
 
-## 3. Staged Execution & Verification
+## 3. Staged Execution, `--dry-run` Gate & Spend Approval
 
-Always preview with `--dry-run` before running paid API calls (note that `--dry-run` still fetches/caches `<base_url>/models` catalog metadata when online, while skipping inference calls and project writes):
+Always run `--dry-run` before any paid API stage (note `--dry-run` may fetch/cache `<base_url>/models` metadata when online while skipping inference calls and project writes). **Never auto-pass `--yes` / `-y` on a paid or unpriced stage.**
+
+After `--dry-run`, show the user the preflight table (`Est. Tokens`, `Est. Cost`, `Pricing Source`, page/chunk/batch counts, `Warnings`) along with a rough time expectation (and recommend timing a `--max-batches 1` or `--chapters 1` pilot run on longer books). **Stop and ask explicit permission before executing live** whenever `Est. Cost > $0` or pricing is `Unknown` / `-` (`unpriced-paid` or `--backend gemini`), stating the estimated cost and active `--max-cost` / batch cap:
 
 1. **Ingest & proof OCR:**
-   - Run `eoat ingest <input> --dry-run` (or pass `--backend` / `--vision-model` for VLM OCR on historical/garbled scans).
-   - Run `eoat ingest <input>` and verify sections with `eoat status --chapters` and optionally `eoat build --mode source --format pdf`.
+   - Run `eoat ingest <input> --dry-run` (or pass `--backend` / `--vision-model` + `--max-cost` for VLM OCR on historical/garbled scans).
+   - After user sign-off (if paid/VLM), run `eoat ingest <input>` and verify sections with `eoat status --chapters` and optionally `eoat build --mode source --format pdf`.
 2. **Glossary extraction:**
-   - Run `eoat glossary --run <name> --dry-run`, then `eoat glossary --run <name>`.
+   - Run `eoat glossary --run <name> --dry-run` (+ `--max-cost` if cloud), get OK if paid/unpriced, then run `eoat glossary --run <name>`.
 3. **Translate (resumable per batch):**
-   - Run `eoat translate --run <name> --dry-run`, then start with a small slice (`--chapters 1` or `--max-batches 1`).
+   - Run `eoat translate --run <name> --dry-run` (+ `--max-cost` if cloud), get OK if paid/unpriced, then start with a small timed slice (`--chapters 1` or `--max-batches 1`).
 4. **Build & export:**
    - Build outputs: `eoat build --run <name> --mode target|source|bilingual --format both`.
    - Export datasets: `eoat export <file> --format jsonl|golden-jsonl|chat-jsonl|tmx|xml --run <name>`.

@@ -818,9 +818,12 @@ def translate(
             )
     except KeyboardInterrupt as exc:
         saved = store.load_segments()
-        done_now = sum(1 for seg in saved if seg.target)
+        scoped_saved = [
+            seg for seg in saved if chapter_filter is None or seg.chapter_index in chapter_filter
+        ]
+        done_now = sum(1 for seg in scoped_saved if seg.target)
         console.print(
-            f"\n[yellow]Paused by user.[/yellow] {done_now}/{len(saved)} segments saved in "
+            f"\n[yellow]Paused by user.[/yellow] {done_now}/{len(scoped_saved)} segments saved in "
             f"{store.segments_path}; re-run `eoat translate` to resume."
         )
         raise typer.Exit(0) from exc
@@ -829,25 +832,32 @@ def translate(
         raise typer.Exit(2) from exc
     except Exception as exc:
         saved = store.load_segments()
-        done_now = sum(1 for seg in saved if seg.target)
+        scoped_saved = [
+            seg for seg in saved if chapter_filter is None or seg.chapter_index in chapter_filter
+        ]
+        done_now = sum(1 for seg in scoped_saved if seg.target)
         console.print(f"[red]Translation stopped on error:[/red] {exc}")
         console.print(
-            f"[yellow]Saved {done_now}/{len(saved)} segments[/yellow] in {store.segments_path}; "
+            f"[yellow]Saved {done_now}/{len(scoped_saved)} segments[/yellow] in {store.segments_path}; "
             "re-run `eoat translate` to resume."
         )
         raise typer.Exit(1) from exc
 
-    done = sum(1 for seg in updated if seg.target)
-    if done < len(updated):
-        remaining = len(updated) - done
+    scoped_updated = [
+        seg for seg in updated if chapter_filter is None or seg.chapter_index in chapter_filter
+    ]
+    done = sum(1 for seg in scoped_updated if seg.target)
+    scope_note = " in selected chapter(s)" if chapter_filter is not None else ""
+    if done < len(scoped_updated):
+        remaining = len(scoped_updated) - done
         console.print(
-            f"[yellow]Translation paused/incomplete:[/yellow] {done}/{len(updated)} segments translated "
-            f"({remaining} remaining; run cost: ${run_cost:.4f}). Re-run `eoat translate` to finish."
+            f"[yellow]Translation paused/incomplete:[/yellow] {done}/{len(scoped_updated)} segments translated"
+            f"{scope_note} ({remaining} remaining; run cost: ${run_cost:.4f}). Re-run `eoat translate` to finish."
         )
     else:
         console.print(
-            f"[green]Translation complete:[/green] {done}/{len(updated)} segments translated "
-            f"(run cost: ${run_cost:.4f})."
+            f"[green]Translation complete:[/green] {done}/{len(scoped_updated)} segments translated"
+            f"{scope_note} (run cost: ${run_cost:.4f})."
         )
 
 

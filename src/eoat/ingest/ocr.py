@@ -810,10 +810,11 @@ def ingest_document_resumable(
             pricing: ModelPricing | None = None
             if is_vlm_api:
                 if backend == "openrouter":
-                    # OpenRouter only overrides via CLI `--base-url` or EOAT_OPENROUTER_BASE_URL,
-                    # never `config.ingest.base_url` meant for custom `openai-compatible` gateways.
+                    # OpenRouter only overrides via CLI `--base-url` / `--api-key-env` or
+                    # EOAT_OPENROUTER_BASE_URL, never `config.ingest.base_url`/`api_key_env`
+                    # meant for custom `openai-compatible` gateways.
                     resolved_base_url = resolve_openrouter_base_url(base_url_override or None)
-                    env_name = api_key_env_override or config.ingest.api_key_env or "OPENROUTER_API_KEY"
+                    env_name = api_key_env_override or "OPENROUTER_API_KEY"
                 else:
                     raw_base_url = (base_url_override or config.ingest.base_url or "").strip()
                     if not raw_base_url:

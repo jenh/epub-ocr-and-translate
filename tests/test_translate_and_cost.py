@@ -1104,3 +1104,67 @@ def test_api_error_json_retry_warnings_unmetered_budget_and_incomplete_cli(
     assert res.exit_code == 0
     assert "Translation paused/incomplete" in res.stdout
     assert "Translation complete:" not in res.stdout
+
+    # `--chapters 2` reports complete when chapter 2 finishes even if chapter 1 is untranslated.
+    ch_segs = [
+        Segment(id="ch001-p0000", chapter_index=1, seq=0, source="Ch 1"),
+        Segment(id="ch002-p0000", chapter_index=2, seq=0, source="Ch 2"),
+    ]
+    store.save_segments(ch_segs)
+    monkeypatch.setattr(
+        "eoat.cli.create_translator",
+        lambda *_a, **_kw: OpenAICompatTranslator(
+            backend_name="llama-server",
+            base_url="http://localhost:8080/v1",
+            model="local-m",
+            http_client=httpx.Client(
+                transport=httpx.MockTransport(
+                    lambda _r: httpx.Response(
+                        200,
+                        json={
+                            "choices": [{"message": {"content": '<segments><seg id="ch002-p0000">Cap 2</seg></segments>'}}],
+                            "usage": {"prompt_tokens": 5, "completion_tokens": 2},
+                        },
+                    )
+                )
+            ),
+        ),
+    )
+    res_ch2 = CliRunner().invoke(app, ["translate", "--chapters", "2", "--yes"])
+    assert res_ch2.exit_code == 0
+    assert "Translation complete: 1/1 segments translated in selected chapter(s)" in res_ch2.stdout
+    assert "Translation paused/incomplete" not in res_ch2.stdout
+
+
+def test_partial_token_pricing_treated_as_unpriced_and_openrouter_key_isolated(
+    monkeypatch,
+) -> None:
+    from eoat.cost import _parse_model_pricing
+    from eoat.translate.runner import create_translator
+
+    # Missing prompt or completion/output price must return None (never $0), while image stays optional.
+    assert _parse_model_pricing({"id": "m", "pricing": {"prompt": "0.000005"}}) is None
+    assert _parse_model_pricing({"id": "m", "pricing": {"completion": "0.000010"}}) is None
+    assert _parse_model_pricing({"id": "m", "pricing": {"prompt": "0.000005", "completion": ""}}) is None
+    assert _parse_model_pricing({"id": "m", "pricing": {"input": 1.0, "unit": "per_1m_tokens"}}) is None
+    assert _parse_model_pricing({"id": "m", "pricing": {"output": 2.0, "unit": "per_1m_tokens"}}) is None
+
+    ok_no_image = _parse_model_pricing(
+        {"id": "m", "pricing": {"input": 1.0, "output": 2.0, "unit": "per_1m_tokens"}}
+    )
+    assert ok_no_image is not None and ok_no_image.image_per_unit == 0.0
+
+    # `openrouter` must ignore `config.translate.api_key_env` meant for `openai-compatible` gateways.
+    monkeypatch.setenv("MY_GATEWAY_KEY", "sk-wrong-gw")
+    monkeypatch.setenv("OPENROUTER_API_KEY", "sk-or-correct")
+    cfg = ProjectConfig(source_lang="en", target_lang="es")
+    cfg.translate.base_url = "https://gateway.example.com/v1"
+    cfg.translate.api_key_env = "MY_GATEWAY_KEY"
+    tr = create_translator(
+        cfg,
+        backend_override="openrouter",
+        model_override="acme/model:free",
+        http_client=httpx.Client(transport=httpx.MockTransport(lambda _r: httpx.Response(200, json={"data": []}))),
+    )
+    assert tr.api_key == "sk-or-correct"  # type: ignore[attr-defined]
+    assert tr.base_url == "https://openrouter.ai/api/v1"  # type: ignore[attr-defined]

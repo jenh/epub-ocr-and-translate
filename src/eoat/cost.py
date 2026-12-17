@@ -244,10 +244,10 @@ def _extract_input_modalities(entry: dict) -> tuple[str, ...]:
     return ()
 
 
-def _parse_nonneg_float(raw: object) -> float | None:
+def _parse_nonneg_float(raw: object, *, default: float | None = None) -> float | None:
     """Parse a non-negative finite float, rejecting NaN, Inf, booleans, and negatives."""
     if raw is None or raw == "":
-        return 0.0
+        return default
     if isinstance(raw, bool):
         return None
     try:
@@ -267,11 +267,9 @@ def _parse_model_pricing(entry: dict, *, source: str = "openrouter-live") -> Mod
 
     # Schema A: OpenRouter per-token strings/numbers (`prompt`, `completion`, optional `image`).
     if "prompt" in pricing or "completion" in pricing:
-        if pricing.get("prompt") is None and pricing.get("completion") is None:
-            return None
         prompt_pt = _parse_nonneg_float(pricing.get("prompt"))
         completion_pt = _parse_nonneg_float(pricing.get("completion"))
-        image_pu = _parse_nonneg_float(pricing.get("image"))
+        image_pu = _parse_nonneg_float(pricing.get("image"), default=0.0)
         if prompt_pt is None or completion_pt is None or image_pu is None:
             return None
         return ModelPricing(
@@ -284,8 +282,6 @@ def _parse_model_pricing(entry: dict, *, source: str = "openrouter-live") -> Mod
 
     # Schema B: Structured gateway pricing (`input`, `output`, with explicit `unit`).
     if "input" in pricing or "output" in pricing:
-        if pricing.get("input") is None and pricing.get("output") is None:
-            return None
         unit = str(pricing.get("unit") or "").strip().lower()
         if unit in _PER_MILLION_UNITS:
             divisor = 1_000_000.0
@@ -295,7 +291,7 @@ def _parse_model_pricing(entry: dict, *, source: str = "openrouter-live") -> Mod
             return None
         prompt_raw = _parse_nonneg_float(pricing.get("input"))
         completion_raw = _parse_nonneg_float(pricing.get("output"))
-        image_pu = _parse_nonneg_float(pricing.get("image"))
+        image_pu = _parse_nonneg_float(pricing.get("image"), default=0.0)
         if prompt_raw is None or completion_raw is None or image_pu is None:
             return None
         return ModelPricing(

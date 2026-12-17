@@ -572,3 +572,38 @@ def test_openai_compatible_ingest_pricing_headers_and_resume(tmp_path: Path, mon
     assert resumed.cost_usd == pytest.approx(0.03)
     assert vlm_calls == 2
     assert store.load_run_state().total_cost_usd == pytest.approx(0.06)
+
+    # OpenRouter OCR must ignore `config.ingest.api_key_env` and `config.ingest.base_url`.
+    seen_or_auth: list[str | None] = []
+    seen_or_urls: list[str] = []
+
+    def or_handler(request: httpx.Request) -> httpx.Response:
+        seen_or_urls.append(str(request.url))
+        if request.url.path.endswith("/chat/completions"):
+            seen_or_auth.append(request.headers.get("authorization"))
+            return httpx.Response(
+                200,
+                json={"choices": [{"message": {"content": "Page OCR"}}], "usage": {"prompt_tokens": 10, "completion_tokens": 5}},
+            )
+        return httpx.Response(200, json={"data": []})
+
+    monkeypatch.setenv("OPENROUTER_API_KEY", "sk-openrouter-real")
+    or_cfg = ProjectConfig(source_lang="en", target_lang="es")
+    or_cfg.ingest.base_url = "https://other-gateway.example.com/v1"
+    or_cfg.ingest.api_key_env = "MY_VLM_KEY"
+    one_page_pdf = tmp_path / "one_page.pdf"
+    d1 = pymupdf.open()
+    d1.new_page().insert_text((72, 72), "Scan 1")
+    d1.save(one_page_pdf)
+    d1.close()
+
+    or_res = ingest_document_resumable(
+        one_page_pdf,
+        or_cfg,
+        backend_override="openrouter",
+        vision_model_override="google/gemini-3.5-flash-lite:free",
+        http_client=httpx.Client(transport=httpx.MockTransport(or_handler)),
+    )
+    assert not or_res.error
+    assert seen_or_auth == ["Bearer sk-openrouter-real"]
+    assert all(u.startswith("https://openrouter.ai/api/v1/") for u in seen_or_urls)

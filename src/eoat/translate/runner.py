@@ -93,7 +93,8 @@ def create_translator(
             on_trace=on_trace,
         )
     if backend == "openrouter":
-        env_name = api_key_env or "OPENROUTER_API_KEY"
+        # Never inherit `tcfg.api_key_env` meant for `llama-server` / `openai-compatible` gateways.
+        env_name = api_key_env_override or "OPENROUTER_API_KEY"
         api_key = os.environ.get(env_name, "")
         if not api_key:
             raise RuntimeError(
@@ -214,9 +215,9 @@ def preflight_translation(
             backend, config.translate.base_url, base_url_override
         )
         env_name = (
-            api_key_env_override
-            or config.translate.api_key_env
-            or ("OPENROUTER_API_KEY" if backend == "openrouter" else "OPENAI_API_KEY")
+            (api_key_env_override or "OPENROUTER_API_KEY")
+            if backend == "openrouter"
+            else (api_key_env_override or config.translate.api_key_env or "OPENAI_API_KEY")
         )
         api_key = os.environ.get(env_name, "")
 
